@@ -9,8 +9,11 @@ authors.workspace = true
 
 [lints]
 workspace = true
+
 [features]
 quickjs = ["vpack-script/quickjs"]
+vaeljs = ["quickjs"]
+
 [dependencies]
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -23,11 +26,15 @@ quick-xml = { version = "0.41", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1"
 tar = "0.4"
+regex = "1"
+sha2 = "0.10"
+neotales-gotmpl = "=0.0.0-alpha.1"
+neotales-sprig = "=0.0.0-alpha.1"
 neotales-args = { path = "../neotales-args" }
 neotales-process = { path = "../neotales-process" }
 vpack-checksum = { path = "../vpack-checksum" }
 vpack-archive = { path = "../vpack-archive" }
-vpack-script = { path = "../vpack-script" }
+vpack-script = { path = "../vpack-script", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }

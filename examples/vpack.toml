@@ -1,0 +1,22 @@
+# Example declarative TOML configuration (`vpack.toml`).
+schema = 1
+dist = "dist"
+
+[project]
+name = "hello"
+version = "0.1.0"
+
+[checksum]
+algorithms = ["sha256", "blake3"]
+
+[[artifact]]
+id = "hello"
+path = "hello"
+
+[[package]]
+format = "tar.gz"
+artifacts = ["hello"]
+
+[[package]]
+format = "zip"
+artifacts = ["hello"]

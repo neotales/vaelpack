@@ -10,12 +10,15 @@ use std::{
 
 mod binstall;
 mod brew;
+pub mod js_config;
 mod npm;
 mod nuget;
 mod pacman;
 mod remote_installer;
 mod scoop;
 mod winget;
+
+pub use js_config::LoadOptions;
 /// Errors produced while loading, planning or executing a release.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -872,6 +875,12 @@ pub struct Plan {
     /// Legacy flag; cross compilation is configured through matrix artifacts.
     #[serde(default)]
     pub cross_compile: bool,
+    /// Path to the originating `vpack.ts` / `vpack.js` config module when loaded from JS/TS.
+    #[serde(skip)]
+    pub source_script: Option<PathBuf>,
+    /// Discovered JS/TS lifecycle hook names on the originating config module.
+    #[serde(skip)]
+    pub js_hooks: Vec<String>,
 }
 fn default_dist() -> PathBuf {
     "dist".into()
@@ -884,32 +893,53 @@ fn host_targets() -> Vec<Target> {
     }]
 }
 
-/// Loads and validates a TOML or YAML release config and applies its hook.
+/// Loads and validates a `vpack.ts`, `vpack.js`, TOML, or YAML release config and applies its hook.
 ///
 /// # Errors
 /// Returns an error for invalid, unsupported, or unreadable configuration.
 pub fn load(path: &Path) -> Result<Plan, Error> {
-    let input = fs::read_to_string(path).map_err(|e| io("cannot read config", path, e))?;
-    let mut value: serde_json::Value = match path.extension().and_then(|v| v.to_str()) {
-        Some("toml") => {
-            let v: toml::Value = toml::from_str(&input).map_err(Error::Toml)?;
-            serde_json::to_value(v).map_err(Error::Json)?
-        }
-        Some("yaml" | "yml") => serde_yaml::from_str(&input).map_err(Error::Yaml)?,
-        _ => return Err("config must be TOML or YAML".into()),
+    load_with_options(path, &LoadOptions::default())
+}
+
+/// Loads and validates a release config with explicit [`LoadOptions`] (snapshot, nightly, target filter).
+///
+/// # Errors
+/// Returns an error for invalid, unsupported, or unreadable configuration.
+pub fn load_with_options(path: &Path, opts: &LoadOptions) -> Result<Plan, Error> {
+    let (mut value, source_script, js_hooks) = if js_config::is_script_config(path) {
+        let (val, hooks) = js_config::eval_config(path, opts)?;
+        (val, Some(path.to_path_buf()), hooks)
+    } else {
+        let input = fs::read_to_string(path).map_err(|e| io("cannot read config", path, e))?;
+        let val: serde_json::Value = match path.extension().and_then(|v| v.to_str()) {
+            Some("toml") => {
+                let v: toml::Value = toml::from_str(&input).map_err(Error::Toml)?;
+                serde_json::to_value(v).map_err(Error::Json)?
+            }
+            Some("yaml" | "yml") => serde_yaml::from_str(&input).map_err(Error::Yaml)?,
+            _ => return Err("config must be TS, JS, TOML, or YAML".into()),
+        };
+        (val, None, Vec::new())
     };
     for key in ["sign", "notarize", "sbom", "notify"] {
+        if value.get(key).is_some_and(serde_json::Value::is_boolean) {
+            return Err(format!("{key} is not part of vpack").into());
+        }
+    }
+    for key in ["notarize", "notify"] {
         if value.get(key).is_some() {
             return Err(format!("{key} is not part of vpack").into());
         }
     }
     let mut plan: Plan = serde_json::from_value(value.take()).map_err(Error::Json)?;
+    plan.source_script = source_script;
+    plan.js_hooks = js_hooks;
     if let Some(dist) = plan.project.dist.take() {
         plan.dist = dist;
     }
     validate(&plan)?;
     if let Some(script) = &plan.script {
-        if script.engine != "quickjs" {
+        if !matches!(script.engine.as_str(), "quickjs" | "vaeljs") {
             return Err(format!("script engine {} is not implemented", script.engine).into());
         }
         if !vpack_script::AVAILABLE {
@@ -920,6 +950,13 @@ pub fn load(path: &Path) -> Result<Plan, Error> {
         let json = serde_json::to_string(&plan).map_err(Error::Json)?;
         let result = vpack_script::run(&source, &json)?;
         plan = serde_json::from_str(&result).map_err(Error::Json)?;
+        validate(&plan)?;
+    }
+    if let Some(ref script_path) = plan.source_script.clone()
+        && plan.js_hooks.iter().any(|h| h == "amend_plan")
+        && let Some(updated) = js_config::run_hook(script_path, "amend_plan", &plan, opts)?
+    {
+        plan = updated;
         validate(&plan)?;
     }
     expand_matrix(&mut plan)?;
@@ -2752,6 +2789,7 @@ pub fn build(plan: &Plan) -> Result<(), Error> {
     if plan.artifacts.iter().any(|a| a.matrix) {
         return Err("matrix must be expanded by loading the config".into());
     }
+    run_js_lifecycle_hook(plan, "before_build")?;
     let temp_root = validated_build_temp_root(plan)?;
     for artifact in &plan.artifacts {
         match fs::metadata(&artifact.path) {
@@ -2840,6 +2878,16 @@ pub fn build(plan: &Plan) -> Result<(), Error> {
         }
         fs::copy(&output, &artifact.path)
             .map_err(|e| io("cannot save built artifact", &artifact.path, e))?;
+    }
+    run_js_lifecycle_hook(plan, "after_build")?;
+    Ok(())
+}
+
+fn run_js_lifecycle_hook(plan: &Plan, hook_name: &str) -> Result<(), Error> {
+    if let Some(ref script_path) = plan.source_script
+        && plan.js_hooks.iter().any(|h| h == hook_name)
+    {
+        let _ = js_config::run_hook(script_path, hook_name, plan, &LoadOptions::default())?;
     }
     Ok(())
 }
@@ -3969,6 +4017,7 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
     preflight_package(plan)?;
     let artifacts: HashMap<_, _> = plan.artifacts.iter().map(|a| (a.id.as_str(), a)).collect();
     build(plan)?;
+    run_js_lifecycle_hook(plan, "before_package")?;
     fs::create_dir_all(&plan.dist)
         .map_err(|e| io("cannot create dist directory", &plan.dist, e))?;
     let mut outputs = Vec::new();
@@ -4061,7 +4110,9 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
         }
         outputs.push(dest);
     }
-    write_checksums(plan, &outputs)
+    write_checksums(plan, &outputs)?;
+    run_js_lifecycle_hook(plan, "after_package")?;
+    Ok(())
 }
 
 fn write_checksums(plan: &Plan, outputs: &[PathBuf]) -> Result<(), Error> {
