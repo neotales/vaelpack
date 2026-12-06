@@ -277,6 +277,7 @@ pub fn normalize_js_config(value: Value) -> Value {
 const PRESERVE_MAP_KEYS: &[&str] = &[
     "env",
     "labels",
+    "vars",
     "architectures",
     "deb_architectures",
     "rpm_architectures",

@@ -29,9 +29,14 @@ All crates follow the `vaelpack*` naming convention while CLI executables are na
 Shared Neotales crates are pulled directly from crates.io: `vaeljs-lite-core`, `neotales-args`,
 `neotales-exec`, `neotales-dotenv`, `neotales-env`, `neotales-gotmpl`, and `neotales-sprig`.
 
+Vaelget crates (`vaelget-core`, `vaelget-manifest`, `vaelget-vpkg`, `vaelget-registry`) are enabled
+by default via the [`vendor/vaelget`](vendor/vaelget) git submodule (`prototypes` branch) to power
+native `.vpkg` packaging (`vpkg` / `ngp`), `vpack vpkg inspect`, and `vpack publish --to vaelget`.
+
 ## Quick Start (`vpack.ts`)
 
 ```sh
+git submodule update --init --recursive
 cargo build --release --bin vpack --bin vpack-notify
 ```
 
@@ -97,6 +102,8 @@ vpack build
 vpack package
 vpack changelog
 vpack announce --dry-run
+vpack vpkg inspect dist/my-app-1.0.0.vpkg
+vpack publish --to vaelget --registry ./registry --init --name my-registry
 ```
 
 `defineConfig` accepts either a plain object or a sync/async factory `defineConfig((ctx) => ...)`

@@ -403,6 +403,46 @@ export interface RemoteInstallerMetadata {
   name: string;
 }
 
+export interface VpkgMetadata {
+  /** Package identifier override (defaults to lowercased project.name, with target suffix for matrix packages). */
+  id?: string;
+  /** Human-readable display name override (defaults to project.name). */
+  name?: string;
+  /** Package kind: "package" (default), "meta" (metapackage), or "external" (upstream archive). */
+  kind?: "package" | "meta" | "external";
+  /** Output mode: "archive" (default .vpkg .tar.zst) or "manifest" (standalone .toml). */
+  outputMode?: "archive" | "manifest";
+  /** Optional path to a hand-authored vpkg.toml / .yaml / .json manifest. */
+  manifest?: string;
+  /** Optional source directory containing vpkg.toml, files/, and scripts/ to pack verbatim. */
+  sourceDir?: string;
+  description?: string;
+  homepage?: string;
+  license?: string;
+  authors?: string[];
+  tags?: string[];
+  /** Optional constrained vaeljs-lite install script file on disk. */
+  installScript?: string;
+  /** Optional constrained vaeljs-lite uninstall script file on disk. */
+  uninstallScript?: string;
+  /** Optional directory of script modules to embed under scripts/. */
+  scriptsDir?: string;
+  /** Optional directory of extra payload files to embed under files/. */
+  filesDir?: string;
+  /** Zstandard compression level (defaults to 3). */
+  compressionLevel?: number;
+  /** Explicit Vaelget [demands] capability declaration. */
+  demands?: Record<string, unknown>;
+  /** Conditional Vaelget [[dependencies]] list. */
+  dependencies?: Array<Record<string, unknown>>;
+  /** Metapackage [[targets]] list (kind = "meta"). */
+  targets?: Array<Record<string, unknown>>;
+  /** External software [[sources]] list (kind = "external"). */
+  sources?: Array<Record<string, unknown>>;
+  /** Declarative Vaelget [install] block. */
+  install?: Record<string, unknown>;
+}
+
 export type PackageFormat =
   | "tar"
   | "tar.gz"
@@ -428,6 +468,8 @@ export type PackageFormat =
   | "scoop"
   | "brew"
   | "ports"
+  | "vpkg"
+  | "ngp"
   | "docker"
   | "oci"
   | "npm"
@@ -456,6 +498,7 @@ export interface PackageConfig {
   scoop?: ScoopMetadata;
   brew?: BrewMetadata;
   ports?: PortsMetadata;
+  vpkg?: VpkgMetadata;
   docker?: DockerMetadata;
   npm?: NpmMetadata;
   nuget?: NugetMetadata;
