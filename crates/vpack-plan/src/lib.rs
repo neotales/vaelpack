@@ -17,6 +17,7 @@ mod nuget;
 mod pacman;
 pub mod pro;
 mod remote_installer;
+pub mod ruby;
 pub mod sbom;
 mod scoop;
 pub mod template;
@@ -361,6 +362,15 @@ pub struct Builder {
     /// Configuration for the host-only uv and preinstalled `PyInstaller` builder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv: Option<UvBuilder>,
+    /// Configuration for the Ruby builder (Matz's Spinel AOT compiler, wrapper, or gem).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<ruby::RubyBuilder>,
+    /// Extra environment variables passed to the builder process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Extra literal flags appended to the builder command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flags: Vec<String>,
 }
 /// Explicit local inputs for a uv build. No dependencies are installed.
 ///
@@ -1075,7 +1085,7 @@ fn validate(plan: &Plan) -> Result<(), Error> {
                 {
                     return Err("unsupported Go target".into());
                 }
-                if builder.tool == "cargo" {
+                if is_cargo_tool(&builder.tool) {
                     cargo_matrix_target(target)?;
                 }
                 if builder.tool == "zig" {
@@ -1101,7 +1111,7 @@ fn validate(plan: &Plan) -> Result<(), Error> {
                     )
                     .into());
                 }
-                if builder.tool == "cargo" && builder.target.is_some() {
+                if is_cargo_tool(&builder.tool) && builder.target.is_some() {
                     return Err(
                         "cargo target override is not supported for matrix artifacts".into(),
                     );
@@ -1135,10 +1145,24 @@ fn validate(plan: &Plan) -> Result<(), Error> {
     Ok(())
 }
 
+fn is_cargo_tool(tool: &str) -> bool {
+    matches!(tool, "cargo" | "rust")
+}
+
 fn supports_matrix_reuse(tool: &str) -> bool {
     matches!(
         tool,
-        "go" | "cargo" | "zig" | "dotnet" | "bun" | "odin" | "deno" | "node" | "cc" | "uv"
+        "go" | "cargo"
+            | "rust"
+            | "zig"
+            | "dotnet"
+            | "bun"
+            | "odin"
+            | "deno"
+            | "node"
+            | "cc"
+            | "uv"
+            | "ruby"
     )
 }
 
@@ -2023,7 +2047,7 @@ pub fn builder_argv_for_target(
             .into_iter()
             .map(|arg| if arg == "{out}" { out.clone() } else { arg })
             .collect(),
-        "cargo" => {
+        "cargo" | "rust" => {
             let mut args = vec!["cargo".into(), "build".into(), "--release".into()];
             for (flag, value) in [
                 ("--manifest-path", &builder.manifest_path),
@@ -2075,10 +2099,14 @@ pub fn builder_argv_for_target(
             out,
             required(&builder.entry, "entry")?,
         ],
+        "ruby" => ruby::builder_argv(builder, &out, target)?,
         "node" => return Err("Node requires prepare_node_sea".into()),
         "uv" => return Err("uv requires a private build directory".into()),
         name => return Err(format!("builder {name} is not implemented").into()),
     };
+    if !builder.flags.is_empty() && !matches!(builder.tool.as_str(), "command" | "cc") {
+        argv.extend(builder.flags.iter().cloned());
+    }
     add_javascript_target(&mut argv, builder, target)?;
     if let Some(target) = target
         && builder.tool == "odin"
@@ -2176,6 +2204,9 @@ pub struct NodeSeaPreparation {
 ///         dir: None,
 ///         sources: vec![],
 ///         uv: None,
+///         ruby: None,
+///         env: Default::default(),
+///         flags: vec![],
 ///     };
 ///     // Keep this private directory alive until Node has exited. Its drop
 ///     // removes the config on error; close reports cleanup errors on success.
@@ -2436,7 +2467,7 @@ fn collect_builder_output(
     target_directory: Option<&Path>,
 ) -> Result<(), Error> {
     let (source, missing_path) = match builder.tool.as_str() {
-        "cargo" => {
+        "cargo" | "rust" => {
             let manifest_dir = builder.manifest_path.as_ref().map(|manifest| {
                 let path = Path::new(manifest);
                 let parent = path
@@ -2562,6 +2593,9 @@ fn builder_environment(builder: &Builder, artifact: &Artifact) -> BTreeMap<Strin
     {
         env.insert("TMPDIR".into(), tmpdir);
     }
+    for (k, v) in &builder.env {
+        env.insert(k.clone(), v.clone());
+    }
     env
 }
 
@@ -2582,7 +2616,7 @@ fn run_builder(
             ["-target".into(), zig_matrix_target(target)?.into()],
         );
     }
-    let cargo_matrix = builder.tool == "cargo" && artifact.target.is_some();
+    let cargo_matrix = is_cargo_tool(&builder.tool) && artifact.target.is_some();
     let mut cargo_messages =
         if cargo_matrix {
             cargo_target_directory(builder, options)?;
@@ -2617,7 +2651,7 @@ fn run_builder(
     }
     let cwd = std::env::current_dir()
         .map_err(|error| io("cannot inspect working directory", Path::new("."), error))?;
-    let target_directory = if builder.tool == "cargo" && !cargo_matrix {
+    let target_directory = if is_cargo_tool(&builder.tool) && !cargo_matrix {
         Some(cargo_target_directory(builder, options)?)
     } else {
         None
@@ -2908,6 +2942,16 @@ pub fn build(plan: &Plan) -> Result<(), Error> {
         let output = temp
             .path()
             .join(artifact.path.file_name().ok_or("invalid artifact path")?);
+        if builder.tool == "ruby" && ruby::mode(builder)? == "wrapper" {
+            ruby::write_wrapper(builder, &output)?;
+            if let Some(parent) = artifact.path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| io("cannot create artifact directory", parent, e))?;
+            }
+            fs::copy(&output, &artifact.path)
+                .map_err(|e| io("cannot save built artifact", &artifact.path, e))?;
+            continue;
+        }
         if builder.tool == "uv" {
             let scratch = build_tempdir(temp_root.as_deref())
                 .map_err(|e| io("cannot create uv scratch", Path::new("scratch"), e))?;
@@ -3624,6 +3668,9 @@ fn validate_artifact_outputs(
                 builder.entry.as_ref().ok_or("builder requires entry")?;
             } else if builder.tool == "uv" {
                 uv_inputs(builder, artifact.target.as_ref())?;
+            } else if builder.tool == "ruby" && ruby::mode(builder)? == "wrapper" {
+                ruby::validate(builder)?;
+                builder.entry.as_ref().ok_or("builder requires entry")?;
             } else {
                 builder_argv_for_target(builder, Path::new("output"), artifact.target.as_ref())?;
             }
@@ -4467,6 +4514,9 @@ mod tests {
             dir: None,
             sources: vec![],
             uv: None,
+            ruby: None,
+            env: std::collections::BTreeMap::new(),
+            flags: vec![],
         };
         let artifact = Artifact {
             id: "fallback".into(),
