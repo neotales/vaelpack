@@ -1,4 +1,6 @@
-//! Offline planning for a future GitHub draft publisher. No publishing is implemented.
+//! Offline planning for GitHub releases and multi-forge HTTPS release publishing.
+/// Multi-forge (`GitHub`, `GitLab`, `Gitea`, `Forgejo`) release client and planner.
+pub mod forge;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{

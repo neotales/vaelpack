@@ -48,6 +48,7 @@ fn main() -> ExitCode {
         }
     }
 }
+#[allow(clippy::too_many_lines)]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or("expected a command (try --help)")?;
@@ -73,6 +74,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command == "sbom" {
         return pro_cli::run_sbom(args);
+    }
+    if command == "announce" {
+        return pro_cli::run_announce(args);
     }
     if command == "formats" {
         if args.next().is_some() {
@@ -100,7 +104,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return sign::run(args);
     }
     let args: Vec<String> = args.collect();
-    if command == "publish" && publish_target(&args)? == Some("github") {
+    if command == "publish"
+        && matches!(
+            publish_target(&args)?,
+            Some("github" | "gitlab" | "gitea" | "forgejo")
+        )
+    {
         return github::run(&args);
     }
     let mut args = args.into_iter();
