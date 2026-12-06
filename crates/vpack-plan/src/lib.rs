@@ -11,12 +11,17 @@ use std::{
 mod binstall;
 mod brew;
 pub mod changelog;
+pub mod choco;
+pub mod flatpak;
 pub mod js_config;
+pub mod msi;
+pub mod msix;
 mod npm;
 mod nuget;
 mod pacman;
 pub mod pro;
 mod remote_installer;
+pub mod remote_ps1;
 pub mod ruby;
 pub mod sbom;
 mod scoop;
@@ -211,19 +216,22 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("install.sh", true),
     ("install.ps1", true),
     ("remote-sh", true),
+    ("remote-ps1", true),
     ("deb", true),
     ("rpm", true),
     ("pacman", true),
+    ("flatpak", true),
     ("winget", true),
     ("scoop", true),
-    ("chocolatey", false),
+    ("choco", true),
+    ("chocolatey", true),
     ("brew", true),
     ("ports", false),
     ("ngp", false),
-    ("wix", false),
-    ("msi", false),
-    ("msix", false),
-    ("appx", false),
+    ("wix", true),
+    ("msi", true),
+    ("msix", true),
+    ("appx", true),
     ("npm", true),
     ("macos-pkg", false),
     ("nuget", true),
@@ -432,6 +440,18 @@ pub struct Package {
     /// Opt-in remote raw executable installer configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_installer: Option<RemoteInstallerMetadata>,
+    /// Windows MSI / `WiX` v4 metadata (`msi` / `wix`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msi: Option<msi::MsiMetadata>,
+    /// Windows MSIX / `AppX` metadata (`msix` / `appx`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msix: Option<msix::MsixMetadata>,
+    /// Chocolatey metadata (`choco` / `chocolatey`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choco: Option<choco::ChocoMetadata>,
+    /// Linux Flatpak metadata (`flatpak`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flatpak: Option<flatpak::FlatpakMetadata>,
     /// Optional Go `text/template` filename override (`GoReleaser` Pro).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_template: Option<String>,
@@ -3734,6 +3754,45 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             "{}-{}-{}-{}.{}",
             plan.project.name, plan.project.version, target.os, target.arch, package.format
         )
+    } else if package.format == "remote-ps1" {
+        format!("{}-{}-install.ps1", plan.project.name, plan.project.version)
+    } else if matches!(package.format.as_str(), "choco" | "chocolatey") {
+        let meta = package.choco.as_ref().ok_or("choco requires metadata")?;
+        let id = meta.id.as_deref().unwrap_or(&plan.project.name);
+        if meta.output_mode.as_deref() == Some("source") {
+            format!("{id}-{}-choco", plan.project.version)
+        } else {
+            format!("{id}.{}.nupkg", plan.project.version)
+        }
+    } else if matches!(package.format.as_str(), "msi" | "wix") {
+        let meta = package.msi.as_ref().ok_or("msi requires metadata")?;
+        let arch = meta.architecture.as_deref().unwrap_or("x64");
+        let ext = if meta.mode.as_deref() == Some("wix") {
+            "msi"
+        } else {
+            "wxs"
+        };
+        format!(
+            "{}-{}-{arch}.{ext}",
+            plan.project.name, plan.project.version
+        )
+    } else if matches!(package.format.as_str(), "msix" | "appx") {
+        let meta = package.msix.as_ref().ok_or("msix requires metadata")?;
+        if meta.mode.as_deref() == Some("manifest") {
+            "AppxManifest.xml".to_owned()
+        } else {
+            let arch = meta.architecture.as_deref().unwrap_or("x64");
+            format!(
+                "{}-{}-{arch}.{}",
+                plan.project.name, plan.project.version, package.format
+            )
+        }
+    } else if package.format == "flatpak" {
+        let meta = package
+            .flatpak
+            .as_ref()
+            .ok_or("flatpak requires metadata")?;
+        format!("{}.yml", meta.app_id)
     } else if package.format == "brew" {
         format!("{}.rb", plan.project.name)
     } else if package.format == "scoop" {
@@ -4220,6 +4279,45 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
                     .remote_installer
                     .as_ref()
                     .ok_or("remote installer requires metadata")?,
+            )?;
+        } else if package.format == "remote-ps1" {
+            remote_ps1::write(
+                &dest,
+                package
+                    .remote_installer
+                    .as_ref()
+                    .ok_or("remote-ps1 requires remote_installer metadata")?,
+            )?;
+        } else if matches!(package.format.as_str(), "choco" | "chocolatey") {
+            choco::write(
+                &dest,
+                plan,
+                package.choco.as_ref().ok_or("choco requires metadata")?,
+                &paths,
+            )?;
+        } else if matches!(package.format.as_str(), "msi" | "wix") {
+            msi::write(
+                &dest,
+                plan,
+                package.msi.as_ref().ok_or("msi requires metadata")?,
+                &paths,
+            )?;
+        } else if matches!(package.format.as_str(), "msix" | "appx") {
+            msix::write(
+                &dest,
+                plan,
+                package.msix.as_ref().ok_or("msix requires metadata")?,
+                &paths,
+            )?;
+        } else if package.format == "flatpak" {
+            flatpak::write(
+                &dest,
+                plan,
+                package
+                    .flatpak
+                    .as_ref()
+                    .ok_or("flatpak requires metadata")?,
+                &paths,
             )?;
         } else if package.format == "brew" {
             brew::write(&dest, plan, package)?;

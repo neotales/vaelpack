@@ -3,6 +3,9 @@ use std::{fs, path::Path};
 
 pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
     for package in &plan.packages {
+        if package.format == "remote-ps1" {
+            continue;
+        }
         if package.format != "remote-sh" {
             if package.remote_installer.is_some() {
                 return Err("remote installer metadata requires remote-sh format".into());
