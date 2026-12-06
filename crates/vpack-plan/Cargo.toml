@@ -1,0 +1,33 @@
+[package]
+name = "vpack-plan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+[features]
+quickjs = ["vpack-script/quickjs"]
+[dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.9"
+tempfile = "3"
+same-file = "1"
+quick-xml = { version = "0.41", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+neotales-args = { path = "../neotales-args" }
+neotales-process = { path = "../neotales-process" }
+vpack-checksum = { path = "../vpack-checksum" }
+vpack-archive = { path = "../vpack-archive" }
+vpack-script = { path = "../vpack-script" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

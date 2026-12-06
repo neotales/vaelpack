@@ -1,0 +1,38 @@
+[package]
+name = "vpack"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+[features]
+default = ["quickjs"]
+quickjs = ["vpack-plan/quickjs"]
+gui = ["dep:eframe"]
+[dependencies]
+vpack-plan = { path = "../vpack-plan" }
+vpack-checksum = { path = "../vpack-checksum" }
+vpack-github = { path = "../vpack-github" }
+vpack-gpg = { path = "../vpack-gpg" }
+serde_json = "1"
+semver = "1"
+sha1 = "0.10"
+tempfile = "3"
+toml = "0.9"
+crossterm = "0.29"
+ratatui = "0.30.2"
+eframe = { version = "0.37.0", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+[dev-dependencies]
+serde_yaml = "0.9"
+flate2 = "1"
+xz2 = "0.1"
+zstd = "0.13"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+vpack-plan = { path = "../vpack-plan" }
+vpack-archive = { path = "../vpack-archive" }
+rpm = { version = "=0.18.4", default-features = false, features = ["gzip-compression"] }

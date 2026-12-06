@@ -1,0 +1,21 @@
+[package]
+name = "vpack-archive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+[dependencies]
+thiserror = "2"
+flate2 = "1"
+xz2 = "0.1"
+zstd = "0.13"
+tar = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+same-file = "1"
+rpm = { version = "=0.18.4", default-features = false, features = ["gzip-compression"] }
