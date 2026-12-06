@@ -99,13 +99,57 @@ pub(crate) fn write(output: &Path, plan: &Plan, package: &crate::Package) -> Res
         class.push(chars.next().unwrap_or_default().to_ascii_uppercase());
         class.push_str(chars.as_str());
     }
-    let os = if m.os == "macos" { "macos" } else { "linux" };
     let mut temp = tempfile::NamedTempFile::new_in(output.parent().ok_or("invalid brew output")?)
         .map_err(|e| io("cannot create brew formula", output, e))?;
-    writeln!(temp, "class {class} < Formula\n  desc {}\n  homepage {}\n  url {}\n  sha256 {}\n  version {}\n  license {}\n\n  depends_on :{os}\n  depends_on arch: :{}\n\n  def install\n    bin.install {}\n  end\nend",
-        ruby(&m.description), ruby(&m.homepage), ruby(&m.url), ruby(&m.sha256),
-        ruby(&plan.project.version), ruby(&m.license), m.arch, ruby(&m.bin))
+    if m.kind.as_deref() == Some("cask") {
+        let app_line = m
+            .app
+            .as_deref()
+            .map_or_default(|a| format!("  app {}\n", ruby(a)));
+        let bin_line = if m.app.is_none() {
+            format!("  binary {}\n", ruby(&m.bin))
+        } else {
+            String::new()
+        };
+        let caveats = m
+            .caveats
+            .as_deref()
+            .map_or_default(|c| format!("\n  caveats <<~EOS\n    {c}\n  EOS\n"));
+        writeln!(
+            temp,
+            "cask {} do\n  version {}\n  sha256 {}\n\n  url {}\n  name {}\n  desc {}\n  homepage {}\n\n{app_line}{bin_line}{caveats}end",
+            ruby(&plan.project.name),
+            ruby(&plan.project.version),
+            ruby(&m.sha256),
+            ruby(&m.url),
+            ruby(&plan.project.name),
+            ruby(&m.description),
+            ruby(&m.homepage),
+        )
+        .map_err(|e| io("cannot write brew cask", output, e))?;
+    } else {
+        let os = if m.os == "macos" { "macos" } else { "linux" };
+        let caveats = m.caveats.as_deref().map_or_default(|c| {
+            format!("\n  def caveats\n    <<~EOS\n      {c}\n    EOS\n  end\n")
+        });
+        let test_block = m
+            .test
+            .as_deref()
+            .map_or_default(|t| format!("\n  test do\n    {t}\n  end\n"));
+        writeln!(
+            temp,
+            "class {class} < Formula\n  desc {}\n  homepage {}\n  url {}\n  sha256 {}\n  version {}\n  license {}\n\n  depends_on :{os}\n  depends_on arch: :{}\n\n  def install\n    bin.install {}\n  end{caveats}{test_block}\nend",
+            ruby(&m.description),
+            ruby(&m.homepage),
+            ruby(&m.url),
+            ruby(&m.sha256),
+            ruby(&plan.project.version),
+            ruby(&m.license),
+            m.arch,
+            ruby(&m.bin)
+        )
         .map_err(|e| io("cannot write brew formula", output, e))?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

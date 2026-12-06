@@ -12,6 +12,7 @@ mod binstall;
 mod brew;
 pub mod changelog;
 pub mod choco;
+pub mod docker;
 pub mod flatpak;
 pub mod js_config;
 pub mod msi;
@@ -19,6 +20,7 @@ pub mod msix;
 mod npm;
 mod nuget;
 mod pacman;
+pub mod ports;
 pub mod pro;
 mod remote_installer;
 pub mod remote_ps1;
@@ -226,7 +228,7 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("choco", true),
     ("chocolatey", true),
     ("brew", true),
-    ("ports", false),
+    ("ports", true),
     ("ngp", false),
     ("wix", true),
     ("msi", true),
@@ -236,8 +238,8 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("macos-pkg", false),
     ("nuget", true),
     ("cargo-binstall", true),
-    ("docker", false),
-    ("oci", false),
+    ("docker", true),
+    ("oci", true),
 ];
 
 /// A release project.
@@ -452,6 +454,12 @@ pub struct Package {
     /// Linux Flatpak metadata (`flatpak`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatpak: Option<flatpak::FlatpakMetadata>,
+    /// Docker / OCI container metadata (`docker` / `oci`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker: Option<docker::DockerMetadata>,
+    /// `FreeBSD` Ports skeleton metadata (`ports`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ports: Option<ports::PortsMetadata>,
     /// Optional Go `text/template` filename override (`GoReleaser` Pro).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_template: Option<String>,
@@ -558,6 +566,18 @@ pub struct BrewMetadata {
     pub homepage: String,
     /// Single-line printable license identifier.
     pub license: String,
+    /// Optional Homebrew kind (`"formula"` default or `"cask"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional macOS `.app` bundle name for Homebrew Cask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Optional Homebrew formula `test do` snippet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    /// Optional Homebrew `caveats` text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caveats: Option<String>,
 }
 /// Metadata for one `WinGet` installer. URL reachability and the supplied digest
 /// are not verified; no installer is downloaded, run, or published.
@@ -839,6 +859,18 @@ pub struct PacmanMetadata {
     pub architectures: HashMap<String, String>,
     /// Short printable ASCII description.
     pub description: String,
+    /// Packaging backend: `"makepkg"` (default), `"native"` (pure-Rust `.pkg.tar.gz`), or `"pkgbuild"` (`PKGBUILD` + `.SRCINFO`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Optional upstream project URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional SPDX license identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Optional runtime package dependencies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
 }
 /// Debian binary package metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3725,16 +3757,15 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             format!("{}-{}", plan.project.name, plan.project.version)
         }
     } else if package.format == "pacman" {
-        format!(
-            "{}-{}-1-{}.pkg.tar.gz",
-            plan.project.name,
-            plan.project.version,
-            package
-                .pacman
-                .as_ref()
-                .ok_or("pacman requires metadata")?
-                .architecture
-        )
+        let pm = package.pacman.as_ref().ok_or("pacman requires metadata")?;
+        if pm.backend.as_deref() == Some("pkgbuild") {
+            format!("{}-PKGBUILD", plan.project.name)
+        } else {
+            format!(
+                "{}-{}-1-{}.pkg.tar.gz",
+                plan.project.name, plan.project.version, pm.architecture
+            )
+        }
     } else if package.format == "npm" && package.target.is_some() {
         let target = package.target.as_ref().ok_or("npm requires target")?;
         format!(
@@ -3793,6 +3824,15 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             .as_ref()
             .ok_or("flatpak requires metadata")?;
         format!("{}.yml", meta.app_id)
+    } else if matches!(package.format.as_str(), "docker" | "oci") {
+        let meta = package.docker.as_ref().ok_or("docker requires metadata")?;
+        if meta.mode.as_deref() == Some("dockerfile") {
+            format!("{}-{}.Dockerfile", plan.project.name, plan.project.version)
+        } else {
+            format!("{}-{}.oci.tar", plan.project.name, plan.project.version)
+        }
+    } else if package.format == "ports" {
+        format!("{}-{}-port.tar.gz", plan.project.name, plan.project.version)
     } else if package.format == "brew" {
         format!("{}.rb", plan.project.name)
     } else if package.format == "scoop" {
@@ -4140,7 +4180,14 @@ fn check_destination_artifact_aliases(
 fn preflight_package(plan: &Plan) -> Result<(), Error> {
     validate_outputs(plan, true)?;
     preflight(plan)?;
-    if plan.packages.iter().any(|p| p.format == "pacman") {
+    if plan.packages.iter().any(|p| {
+        p.format == "pacman"
+            && p.pacman
+                .as_ref()
+                .and_then(|m| m.backend.as_deref())
+                .unwrap_or("makepkg")
+                == "makepkg"
+    }) {
         pacman::check_makepkg()?;
     }
     Ok(())
@@ -4318,6 +4365,19 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
                     .as_ref()
                     .ok_or("flatpak requires metadata")?,
                 &paths,
+            )?;
+        } else if matches!(package.format.as_str(), "docker" | "oci") {
+            docker::write(
+                &dest,
+                plan,
+                package.docker.as_ref().ok_or("docker requires metadata")?,
+                &paths,
+            )?;
+        } else if package.format == "ports" {
+            ports::write(
+                &dest,
+                plan,
+                package.ports.as_ref().ok_or("ports requires metadata")?,
             )?;
         } else if package.format == "brew" {
             brew::write(&dest, plan, package)?;
