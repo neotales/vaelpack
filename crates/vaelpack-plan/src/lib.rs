@@ -3812,13 +3812,6 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             binstall::triple(target)?,
             plan.project.version
         )
-    } else if let Some(target) = &package.target {
-        format!(
-            "{}-{}-{}-{}.{}",
-            plan.project.name, plan.project.version, target.os, target.arch, package.format
-        )
-    } else if package.format == "remote-ps1" {
-        format!("{}-{}-install.ps1", plan.project.name, plan.project.version)
     } else if matches!(package.format.as_str(), "choco" | "chocolatey") {
         let meta = package.choco.as_ref().ok_or("choco requires metadata")?;
         let id = meta.id.as_deref().unwrap_or(&plan.project.name);
@@ -3865,6 +3858,13 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
         }
     } else if package.format == "ports" {
         format!("{}-{}-port.tar.gz", plan.project.name, plan.project.version)
+    } else if let Some(target) = &package.target {
+        format!(
+            "{}-{}-{}-{}.{}",
+            plan.project.name, plan.project.version, target.os, target.arch, package.format
+        )
+    } else if package.format == "remote-ps1" {
+        format!("{}-{}-install.ps1", plan.project.name, plan.project.version)
     } else if package.format == "brew" {
         format!("{}.rb", plan.project.name)
     } else if package.format == "scoop" {
@@ -3931,13 +3931,25 @@ fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> 
                     | "tar.gz"
                     | "tar.xz"
                     | "tar.zst"
+                    | "binary"
                     | "deb"
                     | "rpm"
                     | "pacman"
+                    | "flatpak"
+                    | "docker"
+                    | "oci"
+                    | "ports"
+                    | "msi"
+                    | "wix"
+                    | "msix"
+                    | "appx"
+                    | "choco"
+                    | "chocolatey"
                     | "npm"
                     | "cargo-binstall"
                     | "install.sh"
                     | "install.ps1"
+                    | "custom"
             ))
     {
         return Err("invalid matrix package target or format".into());
