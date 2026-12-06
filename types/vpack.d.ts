@@ -14,14 +14,63 @@ export interface GitContext {
 }
 
 export interface ConfigContext {
+  /** Current working directory where `vpack` was invoked. */
+  cwd: string;
   hostOs: string;
   hostArch: string;
+  isWindows: boolean;
+  isLinux: boolean;
+  isMacos: boolean;
   projectDir: string;
   configPath: string;
   env: Record<string, string>;
+  /** Variables loaded from `.env` and `--env-file` sources via `neotales-dotenv`. */
+  dotenv: Record<string, string>;
+  /** CLI `--target` filters if provided. */
+  targets: string[];
   snapshot: boolean;
   nightly: boolean;
   git: GitContext;
+  /** Resolve a path relative to `projectDir`. */
+  resolve(...parts: string[]): string;
+  /** Check if a file or directory exists. */
+  exists(path: string): boolean;
+  /** Read a UTF-8 text file (e.g. `VERSION`, `Cargo.toml`). */
+  readText(path: string): string;
+  /** Read raw file bytes. */
+  readBytes(path: string): Uint8Array;
+  /** Read and JSON-parse a file (e.g. `package.json`, `deno.json`). */
+  readJson<T = unknown>(path: string): T;
+  /** Write UTF-8 text to a file. */
+  writeText(path: string, content: string): void;
+  /** Write raw bytes to a file. */
+  writeBytes(path: string, bytes: Uint8Array): void;
+  /** Execute an external command synchronously (no shell evaluation). */
+  exec(program: string, args?: string[], opts?: Record<string, unknown>): unknown;
+  /** Locate an executable on `PATH`. */
+  which(program: string): string | null;
+  /** Lookup an environment variable from `env`, `dotenv`, or fallback. */
+  envGet(key: string, fallback?: string): string;
+}
+
+export interface BuildHookContext extends ConfigContext {
+  artifact: ArtifactConfig;
+  /** Temporary output path that the custom build function must write. */
+  output: string;
+  target?: TargetConfig;
+  project: ProjectConfig;
+  dist: string;
+}
+
+export interface PackageHookContext extends ConfigContext {
+  package: PackageConfig;
+  /** Resolved artifact file paths belonging to this package. */
+  artifacts: string[];
+  /** Destination path inside `dist` that the custom packager should write. */
+  dest: string;
+  dist: string;
+  project: ProjectConfig;
+  target?: TargetConfig;
 }
 
 export interface ProjectConfig {
@@ -53,6 +102,7 @@ export type BuilderTool =
   | "uv"
   | "ruby"
   | "command"
+  | "script"
   | "cc";
 
 export interface UvBuilderConfig {
@@ -75,7 +125,7 @@ export interface RubyBuilderConfig {
 }
 
 export interface BuilderConfig {
-  tool: BuilderTool;
+  tool?: BuilderTool;
   argv?: string;
   manifestPath?: string;
   package?: string;
@@ -88,6 +138,8 @@ export interface BuilderConfig {
   ruby?: RubyBuilderConfig;
   env?: Record<string, string>;
   flags?: string[];
+  /** Custom JS/TS build function executed by VaelJS when building this artifact. */
+  run?: (ctx: BuildHookContext) => void | Promise<void>;
 }
 
 export interface NpmPlatform {
@@ -101,7 +153,7 @@ export interface ArtifactConfig {
   matrix?: boolean;
   target?: TargetConfig;
   rebuild?: boolean;
-  build?: BuilderConfig;
+  build?: BuilderConfig | ((ctx: BuildHookContext) => void | Promise<void>);
   debArchitecture?: string;
   debArchitectures?: Record<string, string>;
   debTargetNeutral?: boolean;
@@ -380,16 +432,19 @@ export type PackageFormat =
   | "oci"
   | "npm"
   | "nuget"
-  | "cargo-binstall";
+  | "cargo-binstall"
+  | "custom";
 
 export interface PackageConfig {
-  format: PackageFormat;
+  format?: PackageFormat;
   artifacts: string[];
   target?: TargetConfig;
   nameTemplate?: string;
   wrapInDirectory?: boolean | string;
   files?: ExtraFileConfig[];
   formatOverrides?: Array<{ os: string; format: PackageFormat }>;
+  /** Custom JS/TS packager function executed by VaelJS for this package entry. */
+  run?: (ctx: PackageHookContext) => void | Promise<void>;
   deb?: DebMetadata;
   rpm?: RpmMetadata;
   pacman?: PacmanMetadata;

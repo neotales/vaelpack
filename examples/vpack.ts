@@ -5,7 +5,11 @@
 export default defineConfig((ctx) => {
   const version = ctx.snapshot
     ? `0.0.0-snapshot-${ctx.git.shortCommit || "dev"}`
-    : (ctx.git.tag.replace(/^v/, "") || "1.0.0");
+    : (ctx.envGet("APP_VERSION") || ctx.git.tag.replace(/^v/, "") || "1.0.0");
+
+  // You can also read dynamic metadata directly from disk using `ctx`:
+  // const pkg = ctx.readJson<{ name: string; version: string }>("package.json");
+  // const cwd = ctx.cwd;
 
   return {
     project: {

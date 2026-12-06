@@ -7,67 +7,74 @@ configuration alongside TOML and YAML.
 ## Milestones
 
 ### M1 — Core Port (`neo-pack` → `vaelpack`)
-- [x] Workspace ported on `dev` branch (`vpack`, `vpack-plan`, `vpack-script`, `vpack-archive`, `vpack-checksum`, `vpack-github`, `vpack-gpg`, `neotales-args`, `neotales-process`)
+- [x] Workspace ported on `dev` branch with `vaelpack*` crates (`vaelpack`, `vaelpack-plan`, `vaelpack-script`, `vaelpack-archive`, `vaelpack-checksum`, `vaelpack-github`, `vaelpack-gpg`, `vaelpack-notify`) and CLI binaries `vpack` + `vpack-notify`, using crates.io `neotales-args`, `neotales-exec`, `neotales-dotenv`, `neotales-env`, `neotales-gotmpl`, `neotales-sprig`, and `vaeljs-lite-core`
 - [x] Existing archives (`tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip`), installers (`install.sh`, `install.ps1`, `remote-sh`), packages (`deb`, `rpm`, `pacman`, `winget`, `scoop`, `brew`, `npm`, `nuget`, `cargo-binstall`), checksums, GPG signing, GitHub dry-run, SPDX SBOM, TUI, and optional GUI feature
 
 ### M2 — VaelJS (`vaeljs-lite-core`) First-Class `vpack.ts` / `vpack.js`
-- [ ] Replace raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.5`)
-- [ ] First-class `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs` evaluation with `defineConfig`, async config factories `(ctx) => config`, relative TS/JS imports, and `vael:*` builtins
-- [ ] Lifecycle hooks (`amendPlan`, `beforeBuild`, `afterBuild`, `beforePackage`, `afterPackage`)
-- [ ] Idiomatic camelCase + plural TS/JS schema normalization alongside TOML/YAML schema 1
-- [ ] `types/vpack.d.ts`, `vpack init [--ts|--js|--toml|--yaml]`, and `vpack schema`
+- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.5`)
+- [x] First-class `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs` evaluation with `defineConfig`, async config factories `(ctx) => config`, relative TS/JS imports, and `vael:*` builtins
+- [x] Lifecycle hooks (`amendPlan`, `beforeBuild`, `afterBuild`, `beforePackage`, `afterPackage`)
+- [x] Idiomatic camelCase + plural TS/JS schema normalization alongside TOML/YAML schema 1
+- [x] `types/vpack.d.ts`, `vpack init [--ts|--js|--toml|--yaml]`, and `vpack schema [--dts|--json]`
 
 ### M3 — GoReleaser & GoReleaser Pro Core Features
-- [ ] Go `text/template` + Sprig rendering (`neotales-gotmpl` + `neotales-sprig`)
-- [ ] Git metadata + grouped Changelog generation (conventional commits, regex groups, filters, header/footer)
-- [ ] `--snapshot` and `--nightly` release modes
-- [ ] Partial / Split builds (`--target` filtering), `includes`, and `monorepo` composition
-- [ ] Before/after command hooks (shell-free literal argv) + JS/TS hooks
-- [ ] Archive extra `files`, `wrap_in_directory`, `format_overrides`, `name_template`
-- [ ] Universal binaries (macOS Mach-O fat binary / lipo assembly)
-- [ ] Integrated SPDX 2.3 + CycloneDX 1.5 SBOM emission and split checksums
-- [ ] Configurable signing hooks (GPG, Cosign, custom command)
+- [x] Go `text/template` + Sprig rendering (`neotales-gotmpl` + `neotales-sprig`)
+- [x] Git metadata + grouped Changelog generation (conventional commits, regex groups, filters, header/footer)
+- [x] `--snapshot` and `--nightly` release modes
+- [x] Partial / Split builds (`--target` filtering), `includes`, and `monorepo` composition
+- [x] Before/after command hooks (shell-free literal argv) + JS/TS hooks
+- [x] Archive extra `files`, `wrap_in_directory`, `format_overrides`, `name_template`, `binary`
+- [x] Pure-Rust universal binaries (macOS Mach-O `FAT_MAGIC` assembly)
+- [x] Integrated SPDX 2.3 + CycloneDX 1.5 SBOM emission and split checksums
+- [x] Configurable signing hooks (`gpg`, `cosign`, custom literal-argv `command`)
 
 ### M4 — Builders (10 Ecosystems + Command)
-- [ ] `go` (matrix cross-compile via `GOOS`/`GOARCH`)
-- [ ] `rust` / `cargo` (workspace + target matrix + `cargo metadata`)
-- [ ] `odin` (matrix target builds)
-- [ ] `zig` (matrix cross-compile via `-target`)
-- [ ] `dotnet` (`dotnet publish` + RID matrix + `.NET` tools via `nuget`)
-- [ ] `deno` (`deno compile` matrix)
-- [ ] `bun` (`bun build --compile` matrix)
-- [ ] `node` (Node SEA single executable)
-- [ ] `uv` (Python executable packaging via `uv` + PyInstaller)
-- [ ] `ruby` (Matz's **Spinel** AOT compiler `spinel -o ... --target=... --rbs ... --int-overflow=...`, plus Ruby wrapper/gem modes)
-- [ ] `command` (literal argv custom builder)
-- *(C / C++ deep toolchain options deferred to a later milestone; existing basic `cc` compatibility retained)*
+- [x] `go` (matrix cross-compile via `GOOS`/`GOARCH`)
+- [x] `rust` / `cargo` (workspace + target matrix + `cargo metadata`)
+- [x] `odin` (matrix target builds)
+- [x] `zig` (matrix cross-compile via `-target`)
+- [x] `dotnet` (`dotnet publish` + RID matrix + `.NET` tools via `nuget`)
+- [x] `deno` (`deno compile` matrix)
+- [x] `bun` (`bun build --compile` matrix)
+- [x] `node` (Node SEA single executable)
+- [x] `uv` (Python executable packaging via `uv` + PyInstaller)
+- [x] `ruby` (Matz's **Spinel** AOT compiler `spinel -o ... --target=... --rbs ... --int-overflow=...`, plus `wrapper` and `gem` modes)
+- [x] `command` (literal argv custom builder)
+- *(Deep C / C++ toolchain matrices deferred to a later milestone; existing basic `cc` compatibility retained)*
 
 ### M5 — Core Milestone Formats: Windows & Linux
-- [ ] `msi` / `wix` (WiX v4 `.wxs` authoring + optional `wix build` invocation)
-- [ ] `winget` (singleton + multi-file WinGet 1.10 manifests)
-- [ ] `choco` / `chocolatey` (`.nuspec`, `tools/chocolateyinstall.ps1`, `tools/VERIFICATION.txt`, pure-Rust `.nupkg`)
-- [ ] `msix` / `appx` (`AppxManifest.xml` + pure-Rust OPC `.msix`/`.appx` package + optional `makeappx`)
-- [ ] `deb` (single + target matrix pure-Rust `.deb`)
-- [ ] `flatpak` (Flatpak YAML/JSON manifest, `.desktop`, AppStream `.metainfo.xml`, optional `flatpak-builder`)
-- [ ] `rpm` (single + target matrix pure-Rust `.rpm`)
-- [ ] `scoop` (single + multi-arch bucket manifest)
-- [ ] `remote-ps1` (HTTPS SHA-256 verified PowerShell installer)
+- [x] `msi` / `wix` (WiX v4 `.wxs` authoring + optional `wix build` invocation)
+- [x] `winget` (WinGet 1.10 manifest)
+- [x] `choco` / `chocolatey` (`.nuspec`, `tools/chocolateyinstall.ps1`, `tools/VERIFICATION.txt`, pure-Rust `.nupkg`)
+- [x] `msix` / `appx` (`AppxManifest.xml` + pure-Rust OPC `.msix`/`.appx` package + optional `makeappx`)
+- [x] `deb` (single + target matrix pure-Rust `.deb`)
+- [x] `flatpak` (Flatpak YAML manifest, `.desktop`, AppStream `.metainfo.xml`, optional `flatpak-builder`)
+- [x] `rpm` (single + target matrix pure-Rust `.rpm`)
+- [x] `scoop` (Scoop bucket manifest)
+- [x] `remote-ps1` (HTTPS SHA-256 verified PowerShell installer)
 
 ### M6 — Core Milestone Formats: Containers, macOS, BSD & Arch
-- [ ] `docker` / `oci` (Dockerfile emission + pure-Rust OCI Image Layout v1.1 + optional `docker build`/`buildx`)
-- [ ] `brew` (single + multi-platform `on_macos`/`on_linux` Formula + Homebrew Cask)
-- [ ] `ports` (FreeBSD Ports `Makefile`, `distinfo`, `pkg-descr`, `pkg-plist`)
-- [ ] `pacman` (PKGBUILD, `.SRCINFO`, `makepkg`, and pure-Rust `.pkg.tar.zst`/`.pkg.tar.gz`)
-- [ ] `npm` (single, matrix, and meta-package with `optionalDependencies`)
+- [x] `docker` / `oci` (pure-Rust OCI Image Layout v1.1 tarball, `Dockerfile` emission, and optional `docker buildx`)
+- [x] `brew` (Homebrew Formula + Homebrew Cask)
+- [x] `ports` (FreeBSD Ports `Makefile`, `distinfo`, `pkg-descr`, `pkg-plist`)
+- [x] `pacman` (`makepkg`, pure-Rust `native` `.pkg.tar.gz`, and AUR `PKGBUILD` + `.SRCINFO`)
+- [x] `npm` (single + target matrix `.tgz`)
 
 ### M7 — Standalone Notification CLI (`vpack-notify`) & Forge Publishers
-- [ ] Separate zero-bloat `vpack-notify` crate/CLI (extractable to its own repository)
-- [ ] Announcement providers: Slack, Discord, Microsoft Teams, Mattermost, Mastodon, Bluesky, Telegram, Generic Webhook (`ureq` + `rustls`, `--dry-run`, `--payload`)
-- [ ] `vpack announce` bridge to `vpack-notify`
-- [ ] Forge release publishers in `vpack-github`: GitHub, GitLab, Gitea, Forgejo (dry-run + real REST API upload)
+- [x] Separate zero-bloat `vpack-notify` crate/CLI (extractable to its own repository)
+- [x] Announcement providers: Slack, Discord, Microsoft Teams, Mattermost, Mastodon, Bluesky, Telegram, Generic Webhook (`ureq` + `rustls`, `--dry-run`, `--payload`)
+- [x] `vpack announce` bridge to `vpack-notify`
+- [x] Forge release publishers in `vpack-github`: GitHub, GitLab, Gitea, Forgejo (dry-run + real HTTPS REST API upload)
 
 ### M8 — Verification, Binary Size Audit & Documentation
-- [ ] Full workspace `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`
-- [ ] End-to-end CLI smoke tests (`vpack.ts`, `vpack.js`, `vpack.toml`, `vpack.yaml`, `vpack-notify`)
-- [ ] Release binary size comparison (`vpack` vs `vpack-notify`)
-- [ ] Complete `README.md` and `examples/`
+- [x] Full workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`
+- [x] `--no-default-features` verification (`vpack` without QuickJS)
+- [x] Release binary build & size comparison (`vpack` vs `vpack-notify`)
+- [x] End-to-end CLI smoke tests (`vpack.ts`, `vpack.js`, `vpack.toml`, `vpack-notify`)
+- [x] Complete `README.md`, `types/vpack.d.ts`, and `examples/`
+
+## Follow-Up / Future Milestones
+- Deep C / C++ builder matrices (CMake, Meson, Zig CC, MSVC/Clang/GCC sysroots)
+- Multi-file WinGet 1.10 PR automation & Homebrew Tap / Scoop Bucket / AUR git push publishers
+- Native `Vaelhoard` registry publishing & `Vaelspire` OIDC workload identity tokens
+- Apple code-signing & notarization (`macos-pkg`) and Windows Authenticode signing

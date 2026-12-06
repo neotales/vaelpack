@@ -9,8 +9,25 @@ relative imports, and lifecycle hooks) as well as declarative **`vpack.toml`** a
 **`vpack.yaml` / `vpack.yml`** configs.
 
 Release announcements are intentionally decoupled into the separate, zero-bloat **`vpack-notify`**
-CLI (`crates/vpack-notify`) so notification providers do not bloat `vpack` and can be extracted into
+CLI (`crates/vaelpack-notify`) so notification providers do not bloat `vpack` and can be extracted into
 their own repository if desired.
+
+## Workspace Crates
+
+All crates follow the `vaelpack*` naming convention while CLI executables are named `vpack` and
+`vpack-notify`:
+
+- `crates/vaelpack` — `vpack` CLI binary
+- `crates/vaelpack-plan` — release planner, Go templates, changelog, SBOMs, builders, packagers
+- `crates/vaelpack-script` — `vaeljs-lite-core` (QuickJS + TypeScript) config & custom hook runtime
+- `crates/vaelpack-archive` — pure-Rust `tar*`, `zip`, `deb`, `rpm`, and `binary` writers
+- `crates/vaelpack-checksum` — streaming checksums (`sha1`..`blake3`)
+- `crates/vaelpack-github` — offline GitHub dry-run planner + GitHub/GitLab/Gitea/Forgejo HTTP client
+- `crates/vaelpack-gpg` — bounded detached GPG signing backend
+- `crates/vaelpack-notify` — standalone `vpack-notify` release announcement CLI
+
+Shared Neotales crates are pulled directly from crates.io: `vaeljs-lite-core`, `neotales-args`,
+`neotales-exec`, `neotales-dotenv`, `neotales-env`, `neotales-gotmpl`, and `neotales-sprig`.
 
 ## Quick Start (`vpack.ts`)
 
@@ -82,6 +99,16 @@ vpack changelog
 vpack announce --dry-run
 ```
 
+`defineConfig` accepts either a plain object or a sync/async factory `defineConfig((ctx) => ...)`
+receiving `ctx.cwd`, `ctx.projectDir`, `ctx.env`, `ctx.dotenv` (parsed from `.env` and `--env-file`
+via `neotales-dotenv` / `neotales-env`), `ctx.git`, `ctx.snapshot`, `ctx.nightly`, plus file and
+process helpers (`ctx.readText`, `ctx.readJson`, `ctx.writeText`, `ctx.exists`, `ctx.exec`,
+`ctx.which`, `ctx.envGet`).
+
+Artifacts and packages can also supply custom TypeScript/JavaScript build and packager functions
+directly via `build: { run(ctx) { ... } }` (or `build: (ctx) => ...`) and
+`{ format: "custom", run(ctx) { ... } }`.
+
 Configuration auto-discovery checks in order: `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs`,
 `vpack.toml`, `vpack.yaml`, `vpack.yml`.
 
@@ -126,8 +153,8 @@ Run `vpack formats` to inspect all recognized formats.
 
 ## Standalone Notification CLI (`vpack-notify`)
 
-`crates/vpack-notify` builds a tiny standalone executable (`vpack-notify`) with zero dependency on
-`vpack-plan` or QuickJS.
+`crates/vaelpack-notify` builds a tiny standalone executable (`vpack-notify`) with zero dependency on
+`vaelpack-plan` or QuickJS.
 
 Supported providers (`vpack-notify providers`):
 `slack`, `discord`, `teams`, `mattermost`, `mastodon`, `bluesky`, `telegram`, `webhook`.
@@ -153,4 +180,4 @@ cargo clippy --workspace --all-targets --offline -- -D warnings
 cargo test --workspace --offline
 ```
 
-Optional desktop GUI (`eframe`) is opt-in behind `--features gui` in `crates/vpack`.
+Optional desktop GUI (`eframe`) is opt-in behind `--features gui` in `crates/vaelpack`.
