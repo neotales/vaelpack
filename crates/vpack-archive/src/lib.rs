@@ -80,24 +80,101 @@ fn invalid(format: &str, message: &'static str) -> Error {
     }
 }
 
+/// Options controlling archive layout and extra bundled files.
+#[derive(Debug, Clone, Default)]
+pub struct ArchiveOptions {
+    /// Optional top-level directory prefix inside the archive (e.g. `myapp-1.0.0`).
+    pub wrap_in_directory: Option<String>,
+    /// Extra files bundled into the archive as `(source_path, archive_relative_dest)`.
+    pub extra_files: Vec<(PathBuf, String)>,
+}
+
+fn archive_entry_name(prefix: Option<&str>, rel: &str) -> String {
+    match prefix {
+        Some(dir) if !dir.is_empty() => format!("{}/{rel}", dir.trim_end_matches('/')),
+        _ => rel.to_owned(),
+    }
+}
+
 fn write_tar<W: Write>(
     writer: W,
     format: &str,
     output: &Path,
     artifacts: &[PathBuf],
+    opts: &ArchiveOptions,
 ) -> Result<W, Error> {
     let mut archive = tar::Builder::new(writer);
     for path in artifacts {
         let filename = path
             .file_name()
+            .and_then(|n| n.to_str())
             .ok_or_else(|| invalid(format, "missing artifact filename"))?;
+        let entry = archive_entry_name(opts.wrap_in_directory.as_deref(), filename);
         archive
-            .append_path_with_name(path, filename)
+            .append_path_with_name(path, &entry)
             .map_err(|e| io("cannot add artifact", path, e))?;
+    }
+    for (src, dst) in &opts.extra_files {
+        let entry = archive_entry_name(opts.wrap_in_directory.as_deref(), dst);
+        archive
+            .append_path_with_name(src, &entry)
+            .map_err(|e| io("cannot add extra file", src, e))?;
     }
     archive
         .into_inner()
         .map_err(|e| io("cannot finish archive", output, e))
+}
+
+fn write_zip(
+    format: &str,
+    output: &Path,
+    artifacts: &[PathBuf],
+    opts: &ArchiveOptions,
+) -> Result<(), Error> {
+    let file = File::create(output).map_err(|e| io("cannot create archive", output, e))?;
+    let mut archive = zip::ZipWriter::new(file);
+    for path in artifacts {
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| invalid(format, "invalid artifact filename"))?;
+        let entry = archive_entry_name(opts.wrap_in_directory.as_deref(), filename);
+        archive
+            .start_file(
+                entry,
+                zip::write::SimpleFileOptions::default().unix_permissions(0o755),
+            )
+            .map_err(|source| Error::Zip {
+                name: name(output),
+                path: output.to_owned(),
+                source,
+            })?;
+        let mut input = File::open(path).map_err(|e| io("cannot read artifact", path, e))?;
+        std::io::copy(&mut input, &mut archive)
+            .map_err(|e| io("cannot write artifact", path, e))?;
+    }
+    for (src, dst) in &opts.extra_files {
+        let entry = archive_entry_name(opts.wrap_in_directory.as_deref(), dst);
+        archive
+            .start_file(
+                entry,
+                zip::write::SimpleFileOptions::default().unix_permissions(0o644),
+            )
+            .map_err(|source| Error::Zip {
+                name: name(output),
+                path: output.to_owned(),
+                source,
+            })?;
+        let mut input = File::open(src).map_err(|e| io("cannot read extra file", src, e))?;
+        std::io::copy(&mut input, &mut archive)
+            .map_err(|e| io("cannot write extra file", src, e))?;
+    }
+    archive.finish().map_err(|source| Error::Zip {
+        name: name(output),
+        path: output.to_owned(),
+        source,
+    })?;
+    Ok(())
 }
 
 /// Writes an archive or local installer for the supplied artifact files.
@@ -110,65 +187,60 @@ fn write_tar<W: Write>(
 /// # Errors
 /// Returns an error when the format is unsupported or a file operation fails.
 pub fn write(format: &str, output: &Path, artifacts: &[PathBuf]) -> Result<(), Error> {
+    write_with_options(format, output, artifacts, &ArchiveOptions::default())
+}
+
+/// Writes an archive, raw binary, or local installer with optional [`ArchiveOptions`].
+///
+/// # Errors
+/// Returns an error when the format is unsupported or a file operation fails.
+pub fn write_with_options(
+    format: &str,
+    output: &Path,
+    artifacts: &[PathBuf],
+    opts: &ArchiveOptions,
+) -> Result<(), Error> {
     match format {
+        "binary" => {
+            if artifacts.len() != 1 {
+                return Err(invalid(
+                    format,
+                    "binary format requires exactly one artifact",
+                ));
+            }
+            std::fs::copy(&artifacts[0], output)
+                .map_err(|e| io("cannot copy binary artifact", output, e))?;
+        }
         "tar" | "tar.gz" | "tar.xz" | "tar.zst" => {
             let file = File::create(output).map_err(|e| io("cannot create archive", output, e))?;
             match format {
                 "tar" => {
-                    write_tar(file, format, output, artifacts)?;
+                    write_tar(file, format, output, artifacts, opts)?;
                 }
                 "tar.gz" => {
                     let encoder =
                         flate2::write::GzEncoder::new(file, flate2::Compression::default());
-                    write_tar(encoder, format, output, artifacts)?
+                    write_tar(encoder, format, output, artifacts, opts)?
                         .finish()
                         .map_err(|e| io("cannot finish archive", output, e))?;
                 }
                 "tar.xz" => {
                     let encoder = xz2::write::XzEncoder::new(file, 6);
-                    write_tar(encoder, format, output, artifacts)?
+                    write_tar(encoder, format, output, artifacts, opts)?
                         .finish()
                         .map_err(|e| io("cannot finish archive", output, e))?;
                 }
                 "tar.zst" => {
                     let encoder = zstd::stream::write::Encoder::new(file, 0)
                         .map_err(|e| io("cannot create archive", output, e))?;
-                    write_tar(encoder, format, output, artifacts)?
+                    write_tar(encoder, format, output, artifacts, opts)?
                         .finish()
                         .map_err(|e| io("cannot finish archive", output, e))?;
                 }
                 _ => unreachable!(),
             }
         }
-        "zip" => {
-            let file = File::create(output).map_err(|e| io("cannot create archive", output, e))?;
-            let mut archive = zip::ZipWriter::new(file);
-            for path in artifacts {
-                let filename = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| invalid(format, "invalid artifact filename"))?;
-                archive
-                    .start_file(
-                        filename,
-                        zip::write::SimpleFileOptions::default().unix_permissions(0o755),
-                    )
-                    .map_err(|source| Error::Zip {
-                        name: name(output),
-                        path: output.to_owned(),
-                        source,
-                    })?;
-                let mut input =
-                    File::open(path).map_err(|e| io("cannot read artifact", path, e))?;
-                std::io::copy(&mut input, &mut archive)
-                    .map_err(|e| io("cannot write artifact", path, e))?;
-            }
-            archive.finish().map_err(|source| Error::Zip {
-                name: name(output),
-                path: output.to_owned(),
-                source,
-            })?;
-        }
+        "zip" => write_zip(format, output, artifacts, opts)?,
         "install.sh" | "install.ps1" => {
             if artifacts.len() != 1 {
                 return Err(invalid(format, "installer requires exactly one artifact"));

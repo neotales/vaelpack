@@ -1,6 +1,7 @@
 //! The vpack command-line interface.
 mod github;
 mod init;
+mod pro_cli;
 mod sbom;
 mod sign;
 
@@ -66,6 +67,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command == "schema" {
         return init::run_schema(args);
+    }
+    if command == "changelog" {
+        return pro_cli::run_changelog(args);
+    }
+    if command == "sbom" {
+        return pro_cli::run_sbom(args);
     }
     if command == "formats" {
         if args.next().is_some() {
@@ -139,7 +146,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     dispatch_plan_command(&command, &config, plan, out.as_deref())
 }
 
-fn discover_config() -> Option<PathBuf> {
+pub(crate) fn discover_config() -> Option<PathBuf> {
     [
         "vpack.ts",
         "vpack.mts",

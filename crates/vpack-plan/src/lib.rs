@@ -10,12 +10,17 @@ use std::{
 
 mod binstall;
 mod brew;
+pub mod changelog;
 pub mod js_config;
 mod npm;
 mod nuget;
 mod pacman;
+pub mod pro;
 mod remote_installer;
+pub mod sbom;
 mod scoop;
+pub mod template;
+pub mod universal;
 mod winget;
 
 pub use js_config::LoadOptions;
@@ -201,6 +206,7 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("tar.xz", true),
     ("tar.zst", true),
     ("zip", true),
+    ("binary", true),
     ("install.sh", true),
     ("install.ps1", true),
     ("remote-sh", true),
@@ -233,6 +239,18 @@ pub struct Project {
     pub name: String,
     /// Release version.
     pub version: String,
+    /// Optional project description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional project homepage URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    /// Optional SPDX license expression.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Optional maintainer name/email.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintainer: Option<String>,
     /// Optional dist directory, accepted here for TOML table compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dist: Option<PathBuf>,
@@ -404,6 +422,18 @@ pub struct Package {
     /// Opt-in remote raw executable installer configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_installer: Option<RemoteInstallerMetadata>,
+    /// Optional Go `text/template` filename override (`GoReleaser` Pro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_template: Option<String>,
+    /// Optional archive directory wrapper (`true` or custom template string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_in_directory: Option<pro::WrapInDirectory>,
+    /// Extra files bundled into `tar.*` and `zip` archives (e.g. README, LICENSE, completions).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<pro::ExtraFile>,
+    /// Per-OS format overrides (e.g. `zip` on `windows` while `tar.gz` elsewhere).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub format_overrides: Vec<pro::FormatOverride>,
 }
 /// Author-supplied location and digest for a Linux x86-64 raw executable.
 ///
@@ -845,6 +875,12 @@ pub struct Checksums {
     /// Hash algorithms to write.
     #[serde(default)]
     pub algorithms: Vec<String>,
+    /// When `true`, write one `<output>.<algorithm>` file per output in addition to or instead of a combined manifest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split: bool,
+    /// Optional Go template for the combined checksum filename.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_template: Option<String>,
 }
 /// Versioned release configuration and serializable plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -857,6 +893,12 @@ pub struct Plan {
     /// Distribution directory.
     #[serde(default = "default_dist")]
     pub dist: PathBuf,
+    /// Optional sub-configuration files merged into this plan (`GoReleaser` Pro `includes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<PathBuf>,
+    /// Optional monorepo scoping metadata (`GoReleaser` Pro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monorepo: Option<pro::MonorepoConfig>,
     /// Requested checksums.
     #[serde(default)]
     pub checksum: Checksums,
@@ -869,6 +911,30 @@ pub struct Plan {
     /// Package requests.
     #[serde(default, rename = "package")]
     pub packages: Vec<Package>,
+    /// Optional macOS universal (fat) binary definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub universal_binaries: Vec<universal::UniversalBinaryConfig>,
+    /// Optional integrated release SBOM configuration (`SPDX` 2.3 / `CycloneDX` 1.5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sbom: Option<sbom::SbomConfig>,
+    /// Optional changelog generation configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changelog: Option<changelog::ChangelogConfig>,
+    /// Optional signing configuration (`gpg`, `cosign`, or `command`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign: Option<pro::SignConfig>,
+    /// Optional snapshot release version template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<pro::SnapshotConfig>,
+    /// Optional nightly release version template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nightly: Option<pro::NightlyConfig>,
+    /// Optional literal-argv before/after hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<pro::HooksConfig>,
+    /// Optional release announcement configuration for `vpack-notify`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announce: Option<pro::AnnounceConfig>,
     /// Optional hook.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<Script>,
@@ -937,6 +1003,13 @@ pub fn load_with_options(path: &Path, opts: &LoadOptions) -> Result<Plan, Error>
     if let Some(dist) = plan.project.dist.take() {
         plan.dist = dist;
     }
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    pro::merge_includes(base_dir, &mut plan, opts)?;
+    pro::apply_release_mode(&mut plan, opts)?;
+    pro::filter_targets(&mut plan, &opts.targets)?;
     validate(&plan)?;
     if let Some(script) = &plan.script {
         if !matches!(script.engine.as_str(), "quickjs" | "vaeljs") {
@@ -1300,6 +1373,7 @@ fn validate_matrix_installer(plan: &Plan, package: &Package) -> Result<(), Error
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
     validate_deb_assertion_keys(plan)?;
     validate_rpm_assertion_keys(plan)?;
@@ -1350,6 +1424,7 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
                     | "tar.gz"
                     | "tar.xz"
                     | "tar.zst"
+                    | "binary"
                     | "deb"
                     | "rpm"
                     | "pacman"
@@ -1367,6 +1442,13 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
         for (index, target) in plan.targets.iter().enumerate() {
             let mut item = package.clone();
             item.target = Some(target.clone());
+            if let Some(override_fmt) = package
+                .format_overrides
+                .iter()
+                .find(|ov| ov.os == target.os)
+            {
+                item.format.clone_from(&override_fmt.format);
+            }
             if package.format == "deb" {
                 prepare_deb_matrix_package(plan, package, &mut item, target)?;
             }
@@ -2784,12 +2866,16 @@ fn drain_uv_pipe<T: std::io::Read>(
 ///
 /// # Errors
 /// Returns an error if building fails or no build is configured.
+#[allow(clippy::too_many_lines)]
 pub fn build(plan: &Plan) -> Result<(), Error> {
     validate_outputs(plan, false)?;
     if plan.artifacts.iter().any(|a| a.matrix) {
         return Err("matrix must be expanded by loading the config".into());
     }
     run_js_lifecycle_hook(plan, "before_build")?;
+    if let Some(hooks) = &plan.hooks {
+        pro::run_command_hooks(&hooks.before, plan)?;
+    }
     let temp_root = validated_build_temp_root(plan)?;
     for artifact in &plan.artifacts {
         match fs::metadata(&artifact.path) {
@@ -2878,6 +2964,23 @@ pub fn build(plan: &Plan) -> Result<(), Error> {
         }
         fs::copy(&output, &artifact.path)
             .map_err(|e| io("cannot save built artifact", &artifact.path, e))?;
+    }
+    if !plan.universal_binaries.is_empty() {
+        let artifact_map: HashMap<_, _> =
+            plan.artifacts.iter().map(|a| (a.id.as_str(), a)).collect();
+        for ub in &plan.universal_binaries {
+            let inputs: Vec<PathBuf> = ub
+                .artifacts
+                .iter()
+                .map(|id| {
+                    artifact_map
+                        .get(id.as_str())
+                        .map(|a| a.path.clone())
+                        .ok_or_else(|| Error::Invalid(format!("unknown universal artifact {id}")))
+                })
+                .collect::<Result<_, _>>()?;
+            universal::assemble(&inputs, &ub.output)?;
+        }
     }
     run_js_lifecycle_hook(plan, "after_build")?;
     Ok(())
@@ -3529,8 +3632,32 @@ fn validate_artifact_outputs(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
-    let filename = if package.format == "pacman" {
+    let filename = if let Some(tmpl) = &package.name_template {
+        let ctx = pro::template_context(plan, package.target.as_ref(), &LoadOptions::default());
+        let rendered = template::render(tmpl, &ctx)?;
+        if package.format == "binary" || rendered.ends_with(&format!(".{}", package.format)) {
+            rendered
+        } else if matches!(
+            package.format.as_str(),
+            "tar" | "tar.gz" | "tar.xz" | "tar.zst" | "zip" | "deb" | "rpm"
+        ) {
+            format!("{rendered}.{}", package.format)
+        } else {
+            rendered
+        }
+    } else if package.format == "binary" {
+        if let Some(target) = &package.target {
+            let ext = if target.os == "windows" { ".exe" } else { "" };
+            format!(
+                "{}-{}-{}-{}{ext}",
+                plan.project.name, plan.project.version, target.os, target.arch
+            )
+        } else {
+            format!("{}-{}", plan.project.name, plan.project.version)
+        }
+    } else if package.format == "pacman" {
         format!(
             "{}-{}-1-{}.pkg.tar.gz",
             plan.project.name,
@@ -4013,6 +4140,7 @@ fn copy_installer_artifacts(
 /// Returns an error for invalid or unsupported plans or failed operations.
 /// Preflight rejects invalid outputs before building; later failures may leave
 /// artifacts, a distribution directory, or earlier outputs in place.
+#[allow(clippy::too_many_lines)]
 pub fn package(plan: &Plan) -> Result<(), Error> {
     preflight_package(plan)?;
     let artifacts: HashMap<_, _> = plan.artifacts.iter().map(|a| (a.id.as_str(), a)).collect();
@@ -4106,16 +4234,82 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
             if package.deb.is_some() {
                 return Err("deb metadata requires deb format".into());
             }
-            vpack_archive::write(&package.format, &dest, &paths)?;
+            let opts = build_archive_options(plan, package)?;
+            vpack_archive::write_with_options(&package.format, &dest, &paths, &opts)?;
         }
         outputs.push(dest);
     }
-    write_checksums(plan, &outputs)?;
+    if let Some(sbom_cfg) = &plan.sbom {
+        let sbom_files = sbom::emit_for_release(
+            &plan.project.name,
+            &plan.project.version,
+            &plan.dist,
+            &outputs,
+            sbom_cfg,
+        )?;
+        outputs.extend(sbom_files);
+    }
+    if let Some(cl_cfg) = &plan.changelog
+        && !cl_cfg.disable
+        && let Ok(commits) = changelog::read_git_commits(Path::new("."), None, None)
+    {
+        let md = changelog::format_changelog(&commits, cl_cfg)?;
+        let cl_path = plan.dist.join("CHANGELOG.md");
+        fs::write(&cl_path, md).map_err(|e| io("cannot write changelog", &cl_path, e))?;
+    }
+    let checksum_files = write_checksums(plan, &outputs)?;
+    if let Some(sign_cfg) = &plan.sign {
+        let _ = pro::run_sign_hooks(sign_cfg, &outputs, &checksum_files)?;
+    }
+    if let Some(hooks) = &plan.hooks {
+        pro::run_command_hooks(&hooks.after, plan)?;
+    }
     run_js_lifecycle_hook(plan, "after_package")?;
     Ok(())
 }
 
-fn write_checksums(plan: &Plan, outputs: &[PathBuf]) -> Result<(), Error> {
+fn build_archive_options(
+    plan: &Plan,
+    package: &Package,
+) -> Result<vpack_archive::ArchiveOptions, Error> {
+    let wrap_in_directory = match &package.wrap_in_directory {
+        None | Some(pro::WrapInDirectory::Bool(false)) => None,
+        Some(pro::WrapInDirectory::Bool(true)) => {
+            if let Some(target) = &package.target {
+                Some(format!(
+                    "{}-{}-{}-{}",
+                    plan.project.name, plan.project.version, target.os, target.arch
+                ))
+            } else {
+                Some(format!("{}-{}", plan.project.name, plan.project.version))
+            }
+        }
+        Some(pro::WrapInDirectory::Dir(tmpl)) => {
+            let ctx = pro::template_context(plan, package.target.as_ref(), &LoadOptions::default());
+            Some(template::render(tmpl, &ctx)?)
+        }
+    };
+    let mut extra_files = Vec::with_capacity(package.files.len());
+    for file in &package.files {
+        let dst = match &file.dst {
+            Some(d) => d.clone(),
+            None => file
+                .src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or("invalid extra file name")?
+                .to_owned(),
+        };
+        extra_files.push((file.src.clone(), dst));
+    }
+    Ok(vpack_archive::ArchiveOptions {
+        wrap_in_directory,
+        extra_files,
+    })
+}
+
+fn write_checksums(plan: &Plan, outputs: &[PathBuf]) -> Result<Vec<PathBuf>, Error> {
+    let mut written = Vec::new();
     for algorithm in &plan.checksum.algorithms {
         let mut contents = String::new();
         for path in outputs {
@@ -4123,18 +4317,27 @@ fn write_checksums(plan: &Plan, outputs: &[PathBuf]) -> Result<(), Error> {
                 .file_name()
                 .and_then(|v| v.to_str())
                 .ok_or("invalid output filename")?;
-            writeln!(
-                contents,
-                "{}  {name}",
-                vpack_checksum::hash(algorithm, path)?
-            )
-            .map_err(Error::Formatting)?;
+            let digest = vpack_checksum::hash(algorithm, path)?;
+            if plan.checksum.split {
+                let split_path = PathBuf::from(format!("{}.{algorithm}", path.display()));
+                fs::write(&split_path, format!("{digest}  {name}\n"))
+                    .map_err(|e| io("cannot write split checksum", &split_path, e))?;
+                written.push(split_path);
+            }
+            writeln!(contents, "{digest}  {name}").map_err(Error::Formatting)?;
         }
-        let checksum_path = plan.dist.join(vpack_checksum::filename(algorithm)?);
+        let checksum_name = if let Some(tmpl) = &plan.checksum.name_template {
+            let ctx = pro::template_context(plan, None, &LoadOptions::default());
+            template::render(tmpl, &ctx)?
+        } else {
+            vpack_checksum::filename(algorithm)?.to_owned()
+        };
+        let checksum_path = plan.dist.join(checksum_name);
         fs::write(&checksum_path, contents)
             .map_err(|e| io("cannot write checksums", &checksum_path, e))?;
+        written.push(checksum_path);
     }
-    Ok(())
+    Ok(written)
 }
 /// Copies generated distribution files to a local directory.
 ///
