@@ -34,12 +34,12 @@ fn entries(path: &Path) -> Vec<(String, u32, Vec<u8>)> {
 #[test]
 fn cargo_binstall_matrix_uses_default_probe_names_and_layout() {
     let targets = [
-        ("linux", "x86_64", "x86_64-unknown-linux-gnu", "hello"),
-        ("linux", "aarch64", "aarch64-unknown-linux-gnu", "hello"),
-        ("windows", "x86_64", "x86_64-pc-windows-msvc", "hello.exe"),
-        ("windows", "aarch64", "aarch64-pc-windows-msvc", "hello.exe"),
-        ("macos", "x86_64", "x86_64-apple-darwin", "hello"),
-        ("macos", "aarch64", "aarch64-apple-darwin", "hello"),
+        ("linux", "amd64", "x86_64-unknown-linux-gnu", "hello"),
+        ("linux", "arm64", "aarch64-unknown-linux-gnu", "hello"),
+        ("windows", "amd64", "x86_64-pc-windows-msvc", "hello.exe"),
+        ("windows", "arm64", "aarch64-pc-windows-msvc", "hello.exe"),
+        ("macos", "amd64", "x86_64-apple-darwin", "hello"),
+        ("macos", "arm64", "aarch64-apple-darwin", "hello"),
     ];
     let dir = tempfile::tempdir().unwrap();
     let mut config =
@@ -109,13 +109,13 @@ fn cargo_binstall_invalid_plans_fail_before_side_effects() {
 fn cargo_binstall_archive_uses_cargo_binary_name_not_artifact_filename() {
     let dir = tempfile::tempdir().unwrap();
     let config = "schema = 1\n[project]\nname = 'hello'\nversion = '0.1.0'\n\
-                  [[target]]\nos = 'linux'\narch = 'x86_64'\n\
+                  [[target]]\nos = 'linux'\narch = 'amd64'\n\
                   [[artifact]]\nid = 'hello'\npath = 'build/{os}/{arch}/vpack-prebuild'\nmatrix = true\n\
                   [[package]]\nformat = 'cargo-binstall'\nartifacts = ['hello']\n\
                   [package.cargo_binstall]\nbin = 'hello'\n";
-    fs::create_dir_all(dir.path().join("build/linux/x86_64")).unwrap();
+    fs::create_dir_all(dir.path().join("build/linux/amd64")).unwrap();
     fs::write(
-        dir.path().join("build/linux/x86_64/vpack-prebuild"),
+        dir.path().join("build/linux/amd64/vpack-prebuild"),
         b"payload",
     )
     .unwrap();

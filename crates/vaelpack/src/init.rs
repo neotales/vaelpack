@@ -35,6 +35,8 @@ pub(crate) fn run_schema(
                     }
                 },
                 "targets": { "type": "array" },
+                "arch_preset": { "type": "string", "enum": ["vael", "go", "rust", "dotnet", "node", "debian", "rpm", "pacman", "winget", "scoop"] },
+                "arch_overrides": { "type": "object" },
                 "artifacts": { "type": "array" },
                 "packages": { "type": "array" },
                 "checksums": { "type": "object" },
@@ -91,10 +93,10 @@ fn template_for(format: &str, name: &str) -> (&'static str, String) {
                  \x20 }},\n\
                  \x20 dist: \"dist\",\n\
                  \x20 targets: [\n\
-                 \x20   {{ os: \"linux\", arch: \"x86_64\" }},\n\
-                 \x20   {{ os: \"linux\", arch: \"aarch64\" }},\n\
-                 \x20   {{ os: \"macos\", arch: \"aarch64\" }},\n\
-                 \x20   {{ os: \"windows\", arch: \"x86_64\" }},\n\
+                 \x20   {{ os: \"linux\", arch: \"amd64\" }},\n\
+                 \x20   {{ os: \"linux\", arch: \"arm64\" }},\n\
+                 \x20   {{ os: \"macos\", arch: \"arm64\" }},\n\
+                 \x20   {{ os: \"windows\", arch: \"amd64\" }},\n\
                  \x20 ],\n\
                  \x20 artifacts: [\n\
                  \x20   {{\n\
@@ -118,7 +120,7 @@ fn template_for(format: &str, name: &str) -> (&'static str, String) {
                 "export default defineConfig({{\n\
                  \x20 project: {{ name: \"{name}\", version: \"0.1.0\" }},\n\
                  \x20 dist: \"dist\",\n\
-                 \x20 targets: [{{ os: \"linux\", arch: \"x86_64\" }}],\n\
+                 \x20 targets: [{{ os: \"linux\", arch: \"amd64\" }}],\n\
                  \x20 artifacts: [{{ id: \"{name}\", path: \"{name}\" }}],\n\
                  \x20 packages: [{{ format: \"tar.gz\", artifacts: [\"{name}\"] }}],\n\
                  \x20 checksums: {{ algorithms: [\"sha256\"] }},\n\

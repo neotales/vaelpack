@@ -14,8 +14,8 @@ fn run(dir: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn pro_features_templates_extra_files_overrides_sbom_split_checksums_hooks_and_sign() {
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("app-linux-x86_64"), b"linux-bin").unwrap();
-    fs::write(dir.path().join("app-windows-x86_64"), b"win-bin").unwrap();
+    fs::write(dir.path().join("app-linux-amd64"), b"linux-bin").unwrap();
+    fs::write(dir.path().join("app-windows-amd64"), b"win-bin").unwrap();
     fs::write(dir.path().join("README.md"), b"# Hello\n").unwrap();
     fs::write(
         dir.path().join("extra.ts"),
@@ -88,8 +88,8 @@ export default defineConfig({
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let linux_tar = dir.path().join("dist/proapp_2.3.4_Linux_x86_64.tar.gz");
-    let win_zip = dir.path().join("dist/proapp_2.3.4_Windows_x86_64.zip");
+    let linux_tar = dir.path().join("dist/proapp_2.3.4_Linux_amd64.tar.gz");
+    let win_zip = dir.path().join("dist/proapp_2.3.4_Windows_amd64.zip");
     assert!(linux_tar.is_file(), "missing templated linux tar.gz");
     assert!(win_zip.is_file(), "missing format-overridden windows zip");
 
@@ -102,7 +102,7 @@ export default defineConfig({
     assert!(
         names
             .iter()
-            .any(|n| n == "proapp-2.3.4-windows-x86_64/docs/README.md"),
+            .any(|n| n == "proapp-2.3.4-windows-amd64/docs/README.md"),
         "expected wrapped extra file in zip, got {names:?}"
     );
 
@@ -113,7 +113,7 @@ export default defineConfig({
     // Verify split checksums and signing hook output
     assert!(
         dir.path()
-            .join("dist/proapp_2.3.4_Linux_x86_64.tar.gz.sha256")
+            .join("dist/proapp_2.3.4_Linux_amd64.tar.gz.sha256")
             .is_file()
     );
     assert!(dir.path().join("dist/SHA256SUMS.sig").is_file());

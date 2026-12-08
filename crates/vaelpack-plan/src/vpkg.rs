@@ -126,9 +126,10 @@ pub fn output_filename(plan: &Plan, package: &Package) -> Result<String, Error> 
         }
     };
     if let Some(target) = &package.target {
+        let arch = plan.display_arch(&target.arch);
         Ok(format!(
-            "{id}-{}-{}-{}.{ext}",
-            plan.project.version, target.os, target.arch
+            "{id}-{}-{}-{arch}.{ext}",
+            plan.project.version, target.os
         ))
     } else {
         Ok(format!("{id}-{}.{ext}", plan.project.version))
@@ -148,7 +149,8 @@ fn resolve_package_id_str(
             || {
                 let base = plan.project.name.to_ascii_lowercase();
                 if let Some(target) = &package.target {
-                    format!("{base}-{}-{}", target.os, target.arch)
+                    let arch = plan.display_arch(&target.arch);
+                    format!("{base}-{}-{arch}", target.os)
                 } else {
                     base
                 }

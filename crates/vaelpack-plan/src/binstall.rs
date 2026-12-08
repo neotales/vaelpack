@@ -14,17 +14,20 @@ pub(crate) fn target<'a>(plan: &'a Plan, package: &'a Package) -> Result<&'a Tar
 }
 
 pub(crate) fn triple(target: &Target) -> Result<&'static str, Error> {
+    use crate::arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64", None) => Ok("aarch64-unknown-linux-gnu"),
-        ("windows", "x86_64", None) => Ok("x86_64-pc-windows-msvc"),
-        ("windows", "aarch64", None) => Ok("aarch64-pc-windows-msvc"),
-        ("macos", "x86_64", None) => Ok("x86_64-apple-darwin"),
-        ("macos", "aarch64", None) => Ok("aarch64-apple-darwin"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("i686-unknown-linux-gnu"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("x86_64-pc-windows-msvc"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("aarch64-pc-windows-msvc"),
+        ("windows", Some(CanonicalArch::X86), None) => Ok("i686-pc-windows-msvc"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("x86_64-apple-darwin"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("aarch64-apple-darwin"),
         _ => Err("cargo-binstall target has no supported Rust triple".into()),
     }
 }

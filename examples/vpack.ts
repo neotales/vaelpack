@@ -21,11 +21,14 @@ export default defineConfig((ctx) => {
       maintainer: "Neotales <release@example.org>",
     },
     dist: "dist",
+    // Normalized default arches: amd64, arm64, x86, arm, riscv64.
+    // Optionally pick a preset ("vael" | "go" | "rust" | "dotnet" | "node" | "debian" | "rpm" | "pacman" | "winget" | "scoop")
+    // or override specific arches via `archOverrides: { amd64: "x64" }`.
     targets: [
-      { os: "linux", arch: "x86_64" },
-      { os: "linux", arch: "aarch64" },
-      { os: "macos", arch: "aarch64" },
-      { os: "windows", arch: "x86_64" },
+      { os: "linux", arch: "amd64" },
+      { os: "linux", arch: "arm64" },
+      { os: "macos", arch: "arm64" },
+      { os: "windows", arch: "amd64" },
     ],
     artifacts: [
       {

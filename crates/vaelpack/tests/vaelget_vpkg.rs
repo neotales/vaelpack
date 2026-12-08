@@ -119,8 +119,8 @@ export default defineConfig((ctx) => ({
         String::from_utf8_lossy(&pkg.stderr)
     );
 
-    let linux_vpkg = root.join("dist/vtool-linux-x86_64-1.4.0-linux-x86_64.vpkg");
-    let win_vpkg = root.join("dist/vtool-windows-x86_64-1.4.0-windows-x86_64.vpkg");
+    let linux_vpkg = root.join("dist/vtool-linux-x86_64-1.4.0-linux-amd64.vpkg");
+    let win_vpkg = root.join("dist/vtool-windows-x86_64-1.4.0-windows-amd64.vpkg");
     let meta_toml = root.join("dist/vtool-1.4.0.toml");
     assert!(linux_vpkg.is_file(), "missing {}", linux_vpkg.display());
     assert!(win_vpkg.is_file(), "missing {}", win_vpkg.display());

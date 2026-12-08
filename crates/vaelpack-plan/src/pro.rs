@@ -179,7 +179,7 @@ pub fn template_context(
         short_commit,
         branch: git.branch,
         os: target.map_or_else(String::new, |t| t.os.clone()),
-        arch: target.map_or_else(String::new, |t| t.arch.clone()),
+        arch: target.map_or_else(String::new, |t| plan.display_arch(&t.arch)),
         abi: target.and_then(|t| t.abi.clone()).unwrap_or_default(),
         binary: plan.project.name.clone(),
         dist: plan.dist.display().to_string(),
@@ -231,9 +231,19 @@ pub fn filter_targets(plan: &mut Plan, filters: &[String]) -> Result<(), Error> 
     if filters.is_empty() {
         return Ok(());
     }
+    let preset = plan.arch_preset;
+    let overrides = &plan.arch_overrides;
     plan.targets.retain(|t| {
-        let key = format!("{}-{}", t.os, t.arch);
-        filters.iter().any(|f| f == &key || f == &t.os)
+        let canonical = format!("{}-{}", t.os, crate::arch::normalize_arch(&t.arch));
+        let displayed = format!(
+            "{}-{}",
+            t.os,
+            crate::arch::resolve_display_arch(&t.arch, preset, overrides)
+        );
+        filters.iter().any(|f| {
+            let norm = crate::arch::normalize_target_key(f);
+            norm == canonical || f == &displayed || f == &t.os
+        })
     });
     if plan.targets.is_empty() {
         return Err("no configured targets matched --target filter".into());

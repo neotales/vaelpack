@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod arch;
 mod binstall;
 mod brew;
 pub mod changelog;
@@ -34,6 +35,7 @@ pub mod universal;
 pub mod vpkg;
 mod winget;
 
+pub use arch::{ArchPreset, CanonicalArch};
 pub use js_config::LoadOptions;
 #[cfg(feature = "vaelget")]
 pub use {vaelget_core, vaelget_manifest, vaelget_registry, vaelget_vpkg};
@@ -1063,6 +1065,12 @@ pub struct Plan {
     /// Requested matrix targets.
     #[serde(default = "host_targets", rename = "target")]
     pub targets: Vec<Target>,
+    /// Architecture naming preset (`"vael"` default, `"go"`, `"rust"`, `"dotnet"`, `"node"`, `"debian"`, `"rpm"`, `"pacman"`, `"winget"`, `"scoop"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arch_preset: Option<arch::ArchPreset>,
+    /// Per-architecture display name overrides (keys accept canonical names or aliases, e.g. `amd64 = "x64"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub arch_overrides: BTreeMap<String, String>,
     /// Artifact definitions.
     #[serde(default, rename = "artifact")]
     pub artifacts: Vec<Artifact>,
@@ -1106,13 +1114,39 @@ pub struct Plan {
     #[serde(skip)]
     pub js_hooks: Vec<String>,
 }
+impl Plan {
+    /// Resolves the output/display architecture label for `raw_arch` using
+    /// `arch_preset` (defaulting to Vaelpack's normalized `amd64`, `arm64`, `x86`, ...)
+    /// and any explicit `arch_overrides`.
+    #[must_use]
+    pub fn display_arch(&self, raw_arch: &str) -> String {
+        arch::resolve_display_arch(raw_arch, self.arch_preset, &self.arch_overrides)
+    }
+}
+
+fn normalize_plan_targets(plan: &mut Plan) {
+    for target in &mut plan.targets {
+        target.arch = arch::normalize_arch(&target.arch);
+    }
+    for artifact in &mut plan.artifacts {
+        if let Some(target) = &mut artifact.target {
+            target.arch = arch::normalize_arch(&target.arch);
+        }
+    }
+    for package in &mut plan.packages {
+        if let Some(target) = &mut package.target {
+            target.arch = arch::normalize_arch(&target.arch);
+        }
+    }
+}
+
 fn default_dist() -> PathBuf {
     "dist".into()
 }
 fn host_targets() -> Vec<Target> {
     vec![Target {
         os: std::env::consts::OS.into(),
-        arch: std::env::consts::ARCH.into(),
+        arch: arch::normalize_arch(std::env::consts::ARCH),
         abi: None,
     }]
 }
@@ -1166,6 +1200,7 @@ pub fn load_with_options(path: &Path, opts: &LoadOptions) -> Result<Plan, Error>
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     pro::merge_includes(base_dir, &mut plan, opts)?;
+    normalize_plan_targets(&mut plan);
     pro::apply_release_mode(&mut plan, opts)?;
     pro::filter_targets(&mut plan, &opts.targets)?;
     validate(&plan)?;
@@ -1181,6 +1216,7 @@ pub fn load_with_options(path: &Path, opts: &LoadOptions) -> Result<Plan, Error>
         let json = serde_json::to_string(&plan).map_err(Error::Json)?;
         let result = vaelpack_script::run(&source, &json)?;
         plan = serde_json::from_str(&result).map_err(Error::Json)?;
+        normalize_plan_targets(&mut plan);
         validate(&plan)?;
     }
     if let Some(ref script_path) = plan.source_script.clone()
@@ -1188,16 +1224,19 @@ pub fn load_with_options(path: &Path, opts: &LoadOptions) -> Result<Plan, Error>
         && let Some(updated) = js_config::run_hook(script_path, "amend_plan", &plan, opts)?
     {
         plan = updated;
+        normalize_plan_targets(&mut plan);
         validate(&plan)?;
     }
     expand_matrix(&mut plan)?;
     validate(&plan)?;
     Ok(plan)
 }
+#[allow(clippy::too_many_lines)]
 fn validate(plan: &Plan) -> Result<(), Error> {
     if plan.schema != 1 {
         return Err(format!("schema {} is not implemented", plan.schema).into());
     }
+    arch::validate_overrides(&plan.arch_overrides)?;
     if plan.cross_compile {
         return Err("cross compilation is not implemented".into());
     }
@@ -1207,7 +1246,12 @@ fn validate(plan: &Plan) -> Result<(), Error> {
     let mut targets = std::collections::HashSet::new();
     for target in &plan.targets {
         if !valid_target(target) {
-            return Err(format!("unsupported target {}/{}", target.os, target.arch).into());
+            return Err(format!(
+                "unsupported target {}/{}",
+                target.os,
+                plan.display_arch(&target.arch)
+            )
+            .into());
         }
         if !targets.insert(target) {
             return Err("duplicate target".into());
@@ -1227,8 +1271,17 @@ fn validate(plan: &Plan) -> Result<(), Error> {
             if let Some(builder) = &artifact.build {
                 if builder.tool == "go"
                     && !matches!(
-                        (target.os.as_str(), target.arch.as_str()),
-                        ("linux" | "windows" | "macos", "x86_64" | "aarch64")
+                        (target.os.as_str(), arch::CanonicalArch::parse(&target.arch)),
+                        (
+                            "linux" | "windows" | "macos",
+                            Some(
+                                arch::CanonicalArch::Amd64
+                                    | arch::CanonicalArch::Arm64
+                                    | arch::CanonicalArch::X86
+                                    | arch::CanonicalArch::Arm
+                                    | arch::CanonicalArch::Riscv64
+                            )
+                        )
                     )
                 {
                     return Err("unsupported Go target".into());
@@ -1393,49 +1446,71 @@ fn validate_bun_target(
     }
     Ok(())
 }
-// Deliberately limited to common Go targets whose names have unambiguous mappings.
+// Deliberately limited to common targets whose names have unambiguous mappings.
 fn valid_target(target: &Target) -> bool {
     target.abi.is_none()
         && (matches!(
-            (target.os.as_str(), target.arch.as_str()),
-            ("linux" | "windows" | "macos", "x86_64" | "aarch64")
+            (target.os.as_str(), arch::CanonicalArch::parse(&target.arch)),
+            (
+                "linux" | "windows" | "macos",
+                Some(
+                    arch::CanonicalArch::Amd64
+                        | arch::CanonicalArch::Arm64
+                        | arch::CanonicalArch::X86
+                        | arch::CanonicalArch::Arm
+                        | arch::CanonicalArch::Riscv64
+                )
+            )
         ) || *target == host_targets()[0])
 }
 
 fn cargo_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64", None) => Ok("aarch64-unknown-linux-gnu"),
-        ("windows", "x86_64", None) => Ok("x86_64-pc-windows-msvc"),
-        ("windows", "aarch64", None) => Ok("aarch64-pc-windows-msvc"),
-        ("macos", "x86_64", None) => Ok("x86_64-apple-darwin"),
-        ("macos", "aarch64", None) => Ok("aarch64-apple-darwin"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("i686-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm), None) => Ok("armv7-unknown-linux-gnueabihf"),
+        ("linux", Some(CanonicalArch::Riscv64), None) => Ok("riscv64gc-unknown-linux-gnu"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("x86_64-pc-windows-msvc"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("aarch64-pc-windows-msvc"),
+        ("windows", Some(CanonicalArch::X86), None) => Ok("i686-pc-windows-msvc"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("x86_64-apple-darwin"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("aarch64-apple-darwin"),
         _ => Err("unsupported Cargo matrix target".into()),
     }
 }
 
 fn zig_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64-linux-gnu"),
-        ("linux", "aarch64", None) => Ok("aarch64-linux-gnu"),
-        ("windows", "x86_64", None) => Ok("x86_64-windows-gnu"),
-        ("windows", "aarch64", None) => Ok("aarch64-windows-gnu"),
-        ("macos", "x86_64", None) => Ok("x86_64-macos"),
-        ("macos", "aarch64", None) => Ok("aarch64-macos"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64-linux-gnu"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("x86-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm), None) => Ok("arm-linux-gnueabihf"),
+        ("linux", Some(CanonicalArch::Riscv64), None) => Ok("riscv64-linux-gnu"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("x86_64-windows-gnu"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("aarch64-windows-gnu"),
+        ("windows", Some(CanonicalArch::X86), None) => Ok("x86-windows-gnu"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("x86_64-macos"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("aarch64-macos"),
         _ => Err("unsupported Zig matrix target".into()),
     }
 }
 
 fn cc_matrix_target(target: &Target) -> Result<&'static str, Error> {
-    if target.os == "linux" && target.arch == "x86_64" && target.abi.is_none() {
+    if target.os == "linux"
+        && arch::CanonicalArch::parse(&target.arch) == Some(arch::CanonicalArch::Amd64)
+        && target.abi.is_none()
+    {
         Ok("x86_64-unknown-linux-gnu")
     } else {
         Err("unsupported C matrix target".into())
@@ -1443,68 +1518,76 @@ fn cc_matrix_target(target: &Target) -> Result<&'static str, Error> {
 }
 
 fn cc_build_host_supported(os: &str, arch: &str) -> bool {
-    os == "linux" && arch == "x86_64"
+    os == "linux" && arch::CanonicalArch::parse(arch) == Some(arch::CanonicalArch::Amd64)
 }
 
 fn dotnet_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("linux-x64"),
-        ("linux", "aarch64", None) => Ok("linux-arm64"),
-        ("windows", "x86_64", None) => Ok("win-x64"),
-        ("windows", "aarch64", None) => Ok("win-arm64"),
-        ("macos", "x86_64", None) => Ok("osx-x64"),
-        ("macos", "aarch64", None) => Ok("osx-arm64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("linux-x64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("linux-arm64"),
+        ("linux", Some(CanonicalArch::Arm), None) => Ok("linux-arm"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("win-x64"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("win-arm64"),
+        ("windows", Some(CanonicalArch::X86), None) => Ok("win-x86"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("osx-x64"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("osx-arm64"),
         _ => Err("unsupported dotnet matrix target".into()),
     }
 }
 
 fn bun_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("bun-linux-x64"),
-        ("linux", "aarch64", None) => Ok("bun-linux-arm64"),
-        ("windows", "x86_64", None) => Ok("bun-windows-x64"),
-        ("windows", "aarch64", None) => Ok("bun-windows-arm64"),
-        ("macos", "x86_64", None) => Ok("bun-darwin-x64"),
-        ("macos", "aarch64", None) => Ok("bun-darwin-arm64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("bun-linux-x64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("bun-linux-arm64"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("bun-windows-x64"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("bun-windows-arm64"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("bun-darwin-x64"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("bun-darwin-arm64"),
         _ => Err("unsupported Bun matrix target".into()),
     }
 }
 
 fn deno_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64", None) => Ok("aarch64-unknown-linux-gnu"),
-        ("windows", "x86_64", None) => Ok("x86_64-pc-windows-msvc"),
-        ("windows", "aarch64", None) => Ok("aarch64-pc-windows-msvc"),
-        ("macos", "x86_64", None) => Ok("x86_64-apple-darwin"),
-        ("macos", "aarch64", None) => Ok("aarch64-apple-darwin"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64-unknown-linux-gnu"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("x86_64-pc-windows-msvc"),
+        ("windows", Some(CanonicalArch::Arm64), None) => Ok("aarch64-pc-windows-msvc"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("x86_64-apple-darwin"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("aarch64-apple-darwin"),
         _ => Err("unsupported Deno matrix target".into()),
     }
 }
 
 fn odin_matrix_target(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("linux_amd64"),
-        ("linux", "aarch64", None) => Ok("linux_arm64"),
-        ("windows", "x86_64", None) => Ok("windows_amd64"),
-        ("macos", "x86_64", None) => Ok("darwin_amd64"),
-        ("macos", "aarch64", None) => Ok("darwin_arm64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("linux_amd64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("linux_arm64"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("linux_i386"),
+        ("windows", Some(CanonicalArch::Amd64), None) => Ok("windows_amd64"),
+        ("windows", Some(CanonicalArch::X86), None) => Ok("windows_i386"),
+        ("macos", Some(CanonicalArch::Amd64), None) => Ok("darwin_amd64"),
+        ("macos", Some(CanonicalArch::Arm64), None) => Ok("darwin_arm64"),
         _ => Err("unsupported Odin matrix target".into()),
     }
 }
@@ -1568,11 +1651,12 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
         }
         let mut ids = Vec::new();
         for target in &plan.targets {
+            let display_arch = plan.display_arch(&target.arch);
             let mut item = artifact.clone();
-            item.id = format!("{}-{}-{}", artifact.id, target.os, target.arch);
+            item.id = format!("{}-{}-{display_arch}", artifact.id, target.os);
             item.path = path
                 .replace("{os}", &target.os)
-                .replace("{arch}", &target.arch)
+                .replace("{arch}", &display_arch)
                 .into();
             item.matrix = false;
             item.target = Some(target.clone());
@@ -1696,24 +1780,37 @@ fn validate_npm_assertion_keys(plan: &Plan) -> Result<(), Error> {
 }
 
 fn check_npm_keys(map: &HashMap<String, NpmPlatform>, targets: &[&Target]) -> Result<(), Error> {
-    if map.keys().any(|key| {
-        !targets
-            .iter()
-            .any(|target| *key == format!("{}-{}", target.os, target.arch))
-    }) {
+    if map.keys().any(|key| !target_key_matches(key, targets)) {
         return Err("npm matrix assertion has unknown target key".into());
     }
     Ok(())
 }
 
+fn lookup_target_map<'a, V>(map: &'a HashMap<String, V>, target: &Target) -> Option<&'a V> {
+    let canonical = format!("{}-{}", target.os, arch::normalize_arch(&target.arch));
+    map.get(&canonical).or_else(|| {
+        map.iter()
+            .find(|(k, _)| arch::normalize_target_key(k) == canonical)
+            .map(|(_, v)| v)
+    })
+}
+
+fn target_key_matches(key: &str, targets: &[&Target]) -> bool {
+    let normalized = arch::normalize_target_key(key);
+    targets
+        .iter()
+        .any(|target| normalized == format!("{}-{}", target.os, arch::normalize_arch(&target.arch)))
+}
+
 fn npm_target(target: &Target) -> Result<(&'static str, &'static str), Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok(("linux", "x64")),
-        ("linux", "aarch64", None) => Ok(("linux", "arm64")),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok(("linux", "x64")),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok(("linux", "arm64")),
         _ => Err("unsupported npm matrix target or ABI".into()),
     }
 }
@@ -1724,8 +1821,7 @@ fn check_npm_assertion(
     os: &str,
     cpu: &str,
 ) -> Result<(), Error> {
-    let key = format!("{}-{}", target.os, target.arch);
-    match map.get(&key) {
+    match lookup_target_map(map, target) {
         Some(platform) if platform.os == os && platform.cpu == cpu => Ok(()),
         _ => Err("npm matrix platform assertion missing or mismatched".into()),
     }
@@ -1802,11 +1898,7 @@ fn check_deb_keys(
 ) -> Result<(), Error> {
     let mut invalid: Vec<_> = map
         .keys()
-        .filter(|key| {
-            !targets
-                .iter()
-                .any(|target| **key == format!("{}-{}", target.os, target.arch))
-        })
+        .filter(|key| !target_key_matches(key, targets))
         .collect();
     invalid.sort();
     if let Some(key) = invalid.first() {
@@ -1820,13 +1912,14 @@ fn check_deb_keys(
 }
 
 fn check_deb_assertion(
+    plan: &Plan,
     map: &HashMap<String, String>,
     target: &Target,
     architecture: &str,
     owner: &str,
 ) -> Result<(), Error> {
-    let key = format!("{}-{}", target.os, target.arch);
-    let problem = match map.get(&key) {
+    let key = format!("{}-{}", target.os, plan.display_arch(&target.arch));
+    let problem = match lookup_target_map(map, target) {
         None => "missing",
         Some(value) if value != architecture => "mismatched",
         Some(_) => return Ok(()),
@@ -1853,9 +1946,9 @@ fn prepare_deb_matrix_package(
 ) -> Result<(), Error> {
     let architecture = deb_target_architecture(target)?;
     let deb = item.deb.as_mut().ok_or("deb requires metadata")?;
-    check_deb_assertion(&deb.architectures, target, architecture, "package")?;
+    check_deb_assertion(plan, &deb.architectures, target, architecture, "package")?;
     if !deb.architecture.is_empty() && deb.architecture != architecture {
-        return Err(format!("deb matrix package legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, target.arch).into());
+        return Err(format!("deb matrix package legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, plan.display_arch(&target.arch)).into());
     }
     deb.architecture = architecture.into();
     for id in &package.artifacts {
@@ -1866,13 +1959,19 @@ fn prepare_deb_matrix_package(
             .ok_or("unknown artifact")?;
         if artifact.matrix {
             let owner = format!("artifact {}", diagnostic_identifier(id));
-            check_deb_assertion(&artifact.deb_architectures, target, architecture, &owner)?;
+            check_deb_assertion(
+                plan,
+                &artifact.deb_architectures,
+                target,
+                architecture,
+                &owner,
+            )?;
             if artifact
                 .deb_architecture
                 .as_deref()
                 .is_some_and(|value| value != architecture)
             {
-                return Err(format!("deb matrix {owner} legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, target.arch).into());
+                return Err(format!("deb matrix {owner} legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, plan.display_arch(&target.arch)).into());
             }
         } else if !artifact.deb_target_neutral
             || artifact.deb_architecture.as_deref() != Some("all")
@@ -1884,13 +1983,17 @@ fn prepare_deb_matrix_package(
 }
 
 fn deb_target_architecture(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("amd64"),
-        ("linux", "aarch64", None) => Ok("arm64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("amd64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("arm64"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("i386"),
+        ("linux", Some(CanonicalArch::Arm), None) => Ok("armhf"),
+        ("linux", Some(CanonicalArch::Riscv64), None) => Ok("riscv64"),
         _ => Err("unsupported Debian matrix target or ABI".into()),
     }
 }
@@ -1930,11 +2033,7 @@ fn check_rpm_keys(
 ) -> Result<(), Error> {
     let mut invalid: Vec<_> = map
         .keys()
-        .filter(|key| {
-            !targets
-                .iter()
-                .any(|target| **key == format!("{}-{}", target.os, target.arch))
-        })
+        .filter(|key| !target_key_matches(key, targets))
         .collect();
     invalid.sort();
     if let Some(key) = invalid.first() {
@@ -1954,7 +2053,7 @@ fn check_rpm_assertion(
     owner: &str,
 ) -> Result<(), Error> {
     let key = format!("{}-{}", target.os, target.arch);
-    let problem = match map.get(&key) {
+    let problem = match lookup_target_map(map, target) {
         None => "missing",
         Some(value) if value != architecture => "mismatched",
         Some(_) => return Ok(()),
@@ -2013,13 +2112,17 @@ fn prepare_rpm_matrix_package(
 }
 
 fn rpm_target_architecture(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64"),
-        ("linux", "aarch64", None) => Ok("aarch64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("i686"),
+        ("linux", Some(CanonicalArch::Arm), None) => Ok("armv7hl"),
+        ("linux", Some(CanonicalArch::Riscv64), None) => Ok("riscv64"),
         _ => Err("unsupported RPM matrix target or ABI".into()),
     }
 }
@@ -2059,11 +2162,7 @@ fn check_pacman_keys(
 ) -> Result<(), Error> {
     let mut invalid: Vec<_> = map
         .keys()
-        .filter(|key| {
-            !targets
-                .iter()
-                .any(|target| **key == format!("{}-{}", target.os, target.arch))
-        })
+        .filter(|key| !target_key_matches(key, targets))
         .collect();
     invalid.sort();
     if let Some(key) = invalid.first() {
@@ -2083,7 +2182,7 @@ fn check_pacman_assertion(
     owner: &str,
 ) -> Result<(), Error> {
     let key = format!("{}-{}", target.os, target.arch);
-    let problem = match map.get(&key) {
+    let problem = match lookup_target_map(map, target) {
         None => "missing",
         Some(value) if value != architecture => "mismatched",
         Some(_) => return Ok(()),
@@ -2142,13 +2241,16 @@ fn prepare_pacman_matrix_package(
 }
 
 fn pacman_target_architecture(target: &Target) -> Result<&'static str, Error> {
+    use arch::CanonicalArch;
     match (
         target.os.as_str(),
-        target.arch.as_str(),
+        CanonicalArch::parse(&target.arch),
         target.abi.as_deref(),
     ) {
-        ("linux", "x86_64", None) => Ok("x86_64"),
-        ("linux", "aarch64", None) => Ok("aarch64"),
+        ("linux", Some(CanonicalArch::Amd64), None) => Ok("x86_64"),
+        ("linux", Some(CanonicalArch::Arm64), None) => Ok("aarch64"),
+        ("linux", Some(CanonicalArch::X86), None) => Ok("i686"),
+        ("linux", Some(CanonicalArch::Riscv64), None) => Ok("riscv64"),
         _ => Err("unsupported pacman matrix target or ABI".into()),
     }
 }
@@ -2712,9 +2814,12 @@ fn add_go_environment(
         } else {
             &target.os
         };
-        let arch = match target.arch.as_str() {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
+        let arch = match arch::CanonicalArch::parse(&target.arch) {
+            Some(arch::CanonicalArch::Amd64) => "amd64",
+            Some(arch::CanonicalArch::Arm64) => "arm64",
+            Some(arch::CanonicalArch::X86) => "386",
+            Some(arch::CanonicalArch::Arm) => "arm",
+            Some(arch::CanonicalArch::Riscv64) => "riscv64",
             _ => return Err("unsupported Go target architecture".into()),
         };
         env.insert("GOOS".into(), os.into());
@@ -3632,10 +3737,7 @@ fn validate_rpm_packages(plan: &Plan) -> Result<(), Error> {
                     {
                         return Err(format!("rpm matrix {owner} legacy architecture mismatched for target {}-{}; expected {}", target.os, target.arch, rpm.architecture).into());
                     }
-                    artifact
-                        .rpm_architectures
-                        .get(&format!("{}-{}", target.os, target.arch))
-                        .map(String::as_str)
+                    lookup_target_map(&artifact.rpm_architectures, target).map(String::as_str)
                 } else if artifact.rpm_target_neutral
                     && artifact.rpm_architecture.as_deref() == Some("noarch")
                 {
@@ -3703,10 +3805,7 @@ fn validate_pacman_packages(plan: &Plan) -> Result<(), Error> {
                     {
                         return Err(format!("pacman matrix {owner} legacy architecture mismatched for target {}-{}; expected {}", target.os, target.arch, pacman.architecture).into());
                     }
-                    artifact
-                        .pacman_architectures
-                        .get(&format!("{}-{}", target.os, target.arch))
-                        .map(String::as_str)
+                    lookup_target_map(&artifact.pacman_architectures, target).map(String::as_str)
                 } else if artifact.pacman_target_neutral
                     && artifact.pacman_architecture.as_deref() == Some("any")
                 {
@@ -3739,9 +3838,9 @@ fn validate_debian_packages(plan: &Plan) -> Result<(), Error> {
         let deb = package.deb.as_ref().ok_or("deb requires metadata")?;
         if let Some(target) = &package.target {
             let architecture = deb_target_architecture(target)?;
-            check_deb_assertion(&deb.architectures, target, architecture, "package")?;
+            check_deb_assertion(plan, &deb.architectures, target, architecture, "package")?;
             if deb.architecture != architecture {
-                return Err(format!("deb matrix package legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, target.arch).into());
+                return Err(format!("deb matrix package legacy architecture mismatched for target {}-{}; expected {architecture}", target.os, plan.display_arch(&target.arch)).into());
             }
         }
         let mut paths = Vec::new();
@@ -3751,6 +3850,7 @@ fn validate_debian_packages(plan: &Plan) -> Result<(), Error> {
                 if artifact.target.is_some() {
                     let owner = format!("artifact {}", diagnostic_identifier(id));
                     check_deb_assertion(
+                        plan,
                         &artifact.deb_architectures,
                         target,
                         &deb.architecture,
@@ -3761,12 +3861,9 @@ fn validate_debian_packages(plan: &Plan) -> Result<(), Error> {
                         .as_deref()
                         .is_some_and(|value| value != deb.architecture)
                     {
-                        return Err(format!("deb matrix {owner} legacy architecture mismatched for target {}-{}; expected {}", target.os, target.arch, deb.architecture).into());
+                        return Err(format!("deb matrix {owner} legacy architecture mismatched for target {}-{}; expected {}", target.os, plan.display_arch(&target.arch), deb.architecture).into());
                     }
-                    artifact
-                        .deb_architectures
-                        .get(&format!("{}-{}", target.os, target.arch))
-                        .map(String::as_str)
+                    lookup_target_map(&artifact.deb_architectures, target).map(String::as_str)
                 } else if artifact.deb_target_neutral
                     && artifact.deb_architecture.as_deref() == Some("all")
                 {
@@ -3875,9 +3972,10 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
     } else if package.format == "binary" {
         if let Some(target) = &package.target {
             let ext = if target.os == "windows" { ".exe" } else { "" };
+            let arch = plan.display_arch(&target.arch);
             format!(
-                "{}-{}-{}-{}{ext}",
-                plan.project.name, plan.project.version, target.os, target.arch
+                "{}-{}-{}-{arch}{ext}",
+                plan.project.name, plan.project.version, target.os
             )
         } else {
             format!("{}-{}", plan.project.name, plan.project.version)
@@ -3894,9 +3992,10 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
         }
     } else if package.format == "npm" && package.target.is_some() {
         let target = package.target.as_ref().ok_or("npm requires target")?;
+        let arch = plan.display_arch(&target.arch);
         format!(
-            "{}-{}-{}-{}.tgz",
-            plan.project.name, plan.project.version, target.os, target.arch
+            "{}-{}-{}-{arch}.tgz",
+            plan.project.name, plan.project.version, target.os
         )
     } else if package.format == "cargo-binstall" {
         let target = binstall::target(plan, package)?;
@@ -3957,9 +4056,10 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
     } else if package.format == "macos-pkg" {
         macos_pkg::output_filename(plan, package)?
     } else if let Some(target) = &package.target {
+        let arch = plan.display_arch(&target.arch);
         format!(
-            "{}-{}-{}-{}.{}",
-            plan.project.name, plan.project.version, target.os, target.arch, package.format
+            "{}-{}-{}-{arch}.{}",
+            plan.project.name, plan.project.version, target.os, package.format
         )
     } else if package.format == "remote-ps1" {
         format!("{}-{}-install.ps1", plan.project.name, plan.project.version)
@@ -4643,9 +4743,10 @@ fn build_archive_options(
         None | Some(pro::WrapInDirectory::Bool(false)) => None,
         Some(pro::WrapInDirectory::Bool(true)) => {
             if let Some(target) = &package.target {
+                let arch = plan.display_arch(&target.arch);
                 Some(format!(
-                    "{}-{}-{}-{}",
-                    plan.project.name, plan.project.version, target.os, target.arch
+                    "{}-{}-{}-{arch}",
+                    plan.project.name, plan.project.version, target.os
                 ))
             } else {
                 Some(format!("{}-{}", plan.project.name, plan.project.version))

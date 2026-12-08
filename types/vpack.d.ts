@@ -2,7 +2,39 @@
 // Generated / maintained by vaelpack (`vpack schema --dts`).
 
 export type Os = "linux" | "macos" | "windows" | "freebsd" | string;
-export type Arch = "x86_64" | "aarch64" | "x86" | "arm" | "riscv64" | string;
+/**
+ * Normalized Vaelpack architecture identifiers (`amd64`, `arm64`, `x86`, `arm`, `riscv64`,
+ * `ppc64le`, `s390x`, `loong64`). Ecosystem aliases such as `x86_64`, `x64`, `aarch64`, `386`,
+ * `i686`, `armv7` are automatically normalized.
+ */
+export type Arch =
+  | "amd64"
+  | "arm64"
+  | "x86"
+  | "arm"
+  | "riscv64"
+  | "ppc64le"
+  | "s390x"
+  | "loong64"
+  | "x86_64"
+  | "aarch64"
+  | "x64"
+  | "386"
+  | "i686"
+  | string;
+
+/** Ecosystem naming preset for emitted `{arch}` / `.Arch` labels. Defaults to `"vael"`. */
+export type ArchPreset =
+  | "vael"
+  | "go"
+  | "rust"
+  | "dotnet"
+  | "node"
+  | "debian"
+  | "rpm"
+  | "pacman"
+  | "winget"
+  | "scoop";
 
 export interface GitContext {
   tag: string;
@@ -617,6 +649,10 @@ export interface VpackConfig {
   schema?: 1;
   project: ProjectConfig;
   dist?: string;
+  /** Architecture naming preset for emitted filenames and templates (defaults to `"vael"`: `amd64`, `arm64`, `x86`, ...). */
+  archPreset?: ArchPreset;
+  /** Per-architecture output label overrides (e.g. `{ amd64: "x64", x86: "ia32" }`). */
+  archOverrides?: Record<string, string>;
   includes?: string[];
   monorepo?: MonorepoConfig;
   targets?: TargetConfig[];

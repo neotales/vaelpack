@@ -23,7 +23,9 @@ fn success(dir: &Path, args: &[&str]) -> Output {
     output
 }
 fn config(extra: &str) -> String {
-    format!("schema = 1\ndist = 'dist'\n{extra}\n[project]\nname = 'hello'\nversion = '0.1.0'\n")
+    format!(
+        "schema = 1\ndist = 'dist'\narch_preset = 'rust'\n{extra}\n[project]\nname = 'hello'\nversion = '0.1.0'\n"
+    )
 }
 
 #[cfg(unix)]
@@ -4055,8 +4057,8 @@ fn zig_matrix_rejects_unsupported_targets_and_override_before_build() {
             "unsupported target linux/x86_64",
         ),
         (
-            "os='linux'\narch='riscv64'",
-            "unsupported target linux/riscv64",
+            "os='linux'\narch='mips64'",
+            "unsupported target linux/mips64",
         ),
         (
             "os='freebsd'\narch='x86_64'",
@@ -4682,7 +4684,7 @@ fn toml_and_yaml_plan_match() {
         config("[checksum]\nalgorithms = ['sha256']"),
     )
     .unwrap();
-    fs::write(dir.path().join("a.yaml"), "schema: 1\ndist: dist\nchecksum:\n  algorithms: [sha256]\nproject:\n  name: hello\n  version: 0.1.0\n").unwrap();
+    fs::write(dir.path().join("a.yaml"), "schema: 1\ndist: dist\narch_preset: rust\nchecksum:\n  algorithms: [sha256]\nproject:\n  name: hello\n  version: 0.1.0\n").unwrap();
     let a = success(dir.path(), &["plan", "--config", "a.toml"]);
     let b = success(dir.path(), &["plan", "--config", "a.yaml"]);
     assert_eq!(

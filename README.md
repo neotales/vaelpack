@@ -59,11 +59,14 @@ export default defineConfig((ctx) => ({
     license: "MIT",
   },
   dist: "dist",
+  // Normalized default arches: amd64, arm64, x86, arm, riscv64.
+  // Override with `archPreset` ("vael" | "go" | "rust" | "dotnet" | "node" | "debian" | "rpm" | "pacman" | "winget" | "scoop")
+  // and/or `archOverrides: { amd64: "x64" }`.
   targets: [
-    { os: "linux", arch: "x86_64" },
-    { os: "linux", arch: "aarch64" },
-    { os: "macos", arch: "aarch64" },
-    { os: "windows", arch: "x86_64" },
+    { os: "linux", arch: "amd64" },
+    { os: "linux", arch: "arm64" },
+    { os: "macos", arch: "arm64" },
+    { os: "windows", arch: "amd64" },
   ],
   artifacts: [
     {

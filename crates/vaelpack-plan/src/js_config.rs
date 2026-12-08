@@ -278,6 +278,7 @@ const PRESERVE_MAP_KEYS: &[&str] = &[
     "env",
     "labels",
     "vars",
+    "arch_overrides",
     "architectures",
     "deb_architectures",
     "rpm_architectures",

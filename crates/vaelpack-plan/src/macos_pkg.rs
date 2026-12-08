@@ -113,9 +113,10 @@ pub fn output_filename(plan: &Plan, package: &Package) -> Result<String, Error> 
         }
     };
     if let Some(target) = &package.target {
+        let arch = plan.display_arch(&target.arch);
         Ok(format!(
-            "{}-{}-{}-{}.{ext}",
-            plan.project.name, plan.project.version, target.os, target.arch
+            "{}-{}-{}-{arch}.{ext}",
+            plan.project.name, plan.project.version, target.os
         ))
     } else {
         Ok(format!(
