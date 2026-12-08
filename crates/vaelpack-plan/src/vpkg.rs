@@ -176,8 +176,8 @@ mod imp {
 
     use vaelget_core::PackageId;
     use vaelget_manifest::{
-        BinSpec, DependencySpec, ExternalSource, InstallSpec, ManifestDemands, ManifestFormat,
-        MetaTarget, PackageKind, PackageMetadata, VaelManifest,
+        BinEntry, BinSpec, DependencySpec, ExternalSource, InstallSpec, ManifestDemands,
+        ManifestFormat, MetaTarget, PackageKind, PackageMetadata, VaelManifest,
     };
     use vaelget_registry::{init_registry, publish_manifest, publish_vpkg};
     use vaelget_vpkg::{VpkgBuilder, VpkgInspection, inspect, pack};
@@ -321,10 +321,12 @@ mod imp {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .ok_or("invalid artifact filename")?;
-                install.bins.push(BinSpec {
+                install.bins.push(BinEntry::Spec(BinSpec {
                     src: format!("bin/{file_name}"),
                     name: None,
-                });
+                    os: None,
+                    arch: None,
+                }));
             }
         }
 
@@ -445,9 +447,7 @@ mod imp {
                     .ok_or("invalid artifact filename")?;
                 let bytes = fs::read(artifact_path)
                     .map_err(|e| crate::io("cannot read artifact", artifact_path, e))?;
-                builder
-                    .add_file(&format!("bin/{file_name}"), bytes, true)
-                    .map_err(map_err)?;
+                builder.add_bin(file_name, bytes).map_err(map_err)?;
             }
             for extra in &package.files {
                 let rel_target = extra
@@ -680,7 +680,7 @@ mod tests {
         let inspected = inspect_vpkg(&out).unwrap();
         assert_eq!(inspected.manifest.package.id.as_str(), "demo-app");
         assert_eq!(inspected.manifest.package.version, "1.2.3");
-        assert!(inspected.entries.contains(&"files/bin/demo".to_owned()));
+        assert!(inspected.entries.contains(&"bin/demo".to_owned()));
         assert!(inspected.entries.contains(&"CHECKSUMS.sha256".to_owned()));
         assert!(inspected.entries.contains(&"vpkg.toml".to_owned()));
 

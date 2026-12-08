@@ -175,8 +175,9 @@ fn tracked(name: &[u8]) -> Option<&'static str> {
         .map(|(_, canonical)| *canonical)
 }
 
-fn local_name(name: &[u8]) -> &[u8] {
-    name.rsplit(|byte| *byte == b':').next().unwrap_or(name)
+fn local_name(name: &str) -> &[u8] {
+    let bytes = name.as_bytes();
+    bytes.rsplit(|byte| *byte == b':').next().unwrap_or(bytes)
 }
 
 fn unsupported_element(name: &[u8]) -> bool {
@@ -286,20 +287,12 @@ fn declarations(source: &str) -> Result<Declarations, Error> {
             }
             Ok(Event::Text(text)) => {
                 if let Some((_, value)) = &mut current {
-                    let decoded = text
-                        .decode()
-                        .map_err(|_| Error::Invalid("invalid nuget project text".into()))?;
-                    let unescaped = quick_xml::escape::unescape(&decoded)
-                        .map_err(|_| Error::Invalid("invalid nuget project text".into()))?;
-                    value.push_str(&unescaped);
+                    value.push_str(&text.xml10_content());
                 }
             }
             Ok(Event::CData(text)) => {
                 if let Some((_, value)) = &mut current {
-                    let decoded = text
-                        .decode()
-                        .map_err(|_| Error::Invalid("invalid nuget project text".into()))?;
-                    value.push_str(&decoded);
+                    value.push_str(&text.xml10_content());
                 }
             }
             Ok(Event::End(element)) => {
@@ -1265,14 +1258,10 @@ fn package_identity(source: &str) -> Result<(String, String, bool), Error> {
             }
             Ok(Event::Text(text)) => {
                 if let Some(field) = current {
-                    let decoded = text
-                        .decode()
-                        .map_err(|_| Error::Invalid("invalid nuget package metadata".into()))?;
-                    let unescaped = quick_xml::escape::unescape(&decoded)
-                        .map_err(|_| Error::Invalid("invalid nuget package metadata".into()))?;
+                    let content = text.xml10_content();
                     match field {
-                        "id" => id.push_str(&unescaped),
-                        "version" => version.push_str(&unescaped),
+                        "id" => id.push_str(&content),
+                        "version" => version.push_str(&content),
                         _ => {}
                     }
                 }
@@ -1706,7 +1695,10 @@ fn package_entries<R: std::io::Read + std::io::Seek>(
         let entry = archive
             .by_index(index)
             .map_err(|_| Error::Invalid("nuget package is not a valid archive".into()))?;
-        let name = entry.name().to_owned();
+        let name = entry
+            .name()
+            .map_err(|_| Error::Invalid("nuget package contains an invalid entry name".into()))?
+            .into_owned();
         if name.len() > MAX_PACKAGE_ENTRY_NAME_BYTES {
             return Err("nuget package contains an overlong entry name".into());
         }
@@ -2009,22 +2001,26 @@ mod tests {
         let mut bytes = sample_zip();
         let old_eocd = bytes.len() - EOCD_MIN_BYTES;
         let old_central = le_u32(&bytes, old_eocd + 16) as usize;
-        let mut central = bytes[old_central..old_eocd].to_vec();
-        // AES without an AES extra field makes central parsing fail in zip.
-        central[10..12].copy_from_slice(&99u16.to_le_bytes());
+        let central = bytes[old_central..old_eocd].to_vec();
         bytes.extend_from_slice(&vec![0; 6000]);
         let new_central = bytes.len();
-        bytes.extend_from_slice(&central);
+        // Corrupt the trailing central directory and leave a gap before EOCD so
+        // zip 9's constructor rejects the trailing EOCD and falls back to old_eocd.
+        bytes.extend_from_slice(&vec![0; central.len() + 1]);
         let mut eocd = bytes[old_eocd..old_eocd + EOCD_MIN_BYTES].to_vec();
         eocd[16..20].copy_from_slice(&u32::try_from(new_central).unwrap().to_le_bytes());
         bytes.extend_from_slice(&eocd);
-        let (_dir, mut file) = file_for(&bytes);
-        let layout = archive_preflight(&mut file, bytes.len() as u64).unwrap();
-        // Establish that the ordinary constructor actually falls back successfully.
+        let (_dir, file) = file_for(&bytes);
+        // Establish that the ordinary constructor actually falls back to old_eocd.
         assert!(ZipArchive::new(std::io::Cursor::new(bytes.clone())).is_ok());
         let restricted = Rc::new(Cell::new(false));
-        let reader =
-            BoundedSeekFile::new(file, bytes.len() as u64, layout.floor, restricted).unwrap();
+        let reader = BoundedSeekFile::new(
+            file,
+            bytes.len() as u64,
+            u64::try_from(new_central).unwrap(),
+            restricted,
+        )
+        .unwrap();
         assert!(ZipArchive::new(reader).is_err());
     }
 

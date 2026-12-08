@@ -190,12 +190,13 @@ pub fn write(output: &Path, metadata: &Metadata<'_>, artifacts: &[PathBuf]) -> R
         metadata.license,
         metadata.architecture,
         metadata.summary,
-    )
-    .release(metadata.release)
-    .description(metadata.summary)
-    .using_config(config);
+    );
+    builder
+        .release(metadata.release)
+        .description(metadata.summary)
+        .using_config(config);
     for (index, dependency) in metadata.requires.iter().enumerate() {
-        builder = builder.requires(indexed_requirement(index, dependency)?);
+        builder.requires(indexed_requirement(index, dependency)?);
     }
     for path in artifacts {
         let file = std::fs::metadata(path).map_err(|e| io("cannot inspect artifact", path, e))?;
@@ -206,7 +207,7 @@ pub fn write(output: &Path, metadata: &Metadata<'_>, artifacts: &[PathBuf]) -> R
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid("rpm", "invalid artifact filename"))?;
-        builder = builder
+        builder
             .with_file(
                 path,
                 ::rpm::FileOptions::new(format!("/usr/bin/{filename}"))

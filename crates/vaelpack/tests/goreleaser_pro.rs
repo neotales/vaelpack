@@ -11,6 +11,22 @@ fn run(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[cfg(feature = "quickjs")]
+fn zip_entry_names(path: &Path) -> Vec<String> {
+    let zip_file = fs::File::open(path).unwrap();
+    let mut zip_archive = zip::ZipArchive::new(zip_file).unwrap();
+    (0..zip_archive.len())
+        .map(|i| {
+            zip_archive
+                .by_index(i)
+                .unwrap()
+                .name()
+                .unwrap()
+                .into_owned()
+        })
+        .collect()
+}
+
+#[cfg(feature = "quickjs")]
 #[test]
 fn pro_features_templates_extra_files_overrides_sbom_split_checksums_hooks_and_sign() {
     let dir = tempfile::tempdir().unwrap();
@@ -94,11 +110,7 @@ export default defineConfig({
     assert!(win_zip.is_file(), "missing format-overridden windows zip");
 
     // Verify wrapInDirectory + extra file inside zip
-    let zip_file = fs::File::open(&win_zip).unwrap();
-    let mut zip_archive = zip::ZipArchive::new(zip_file).unwrap();
-    let names: Vec<String> = (0..zip_archive.len())
-        .map(|i| zip_archive.by_index(i).unwrap().name().to_owned())
-        .collect();
+    let names = zip_entry_names(&win_zip);
     assert!(
         names
             .iter()

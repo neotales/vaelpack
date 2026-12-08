@@ -143,7 +143,7 @@ export default defineConfig((ctx) => ({
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(entries.contains(&"files/bin/vtool"));
+    assert!(entries.contains(&"bin/vtool"));
     assert!(entries.contains(&"files/share/README.txt"));
     assert!(entries.contains(&"scripts/install.js"));
     assert!(entries.contains(&"CHECKSUMS.sha256"));

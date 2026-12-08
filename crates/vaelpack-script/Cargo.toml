@@ -19,7 +19,7 @@ vaeljs = ["quickjs"]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-vaeljs-lite-core = { version = "=0.0.0-alpha.9", default-features = false, features = [
+vaeljs-lite-core = { version = "=0.0.0-alpha.11", default-features = false, features = [
     "typescript",
     "vael-console",
     "vael-error",

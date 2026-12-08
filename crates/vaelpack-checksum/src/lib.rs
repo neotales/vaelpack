@@ -76,7 +76,7 @@ fn hash_reader(algorithm: &str, reader: &mut impl Read) -> std::io::Result<Strin
         ($ty:ty) => {{
             let mut hasher = <$ty>::new();
             read_chunks(reader, |bytes| hasher.update(bytes))?;
-            format!("{:x}", hasher.finalize())
+            hex_lower(&hasher.finalize())
         }};
     }
     Ok(match algorithm {
@@ -97,6 +97,15 @@ fn hash_reader(algorithm: &str, reader: &mut impl Read) -> std::io::Result<Strin
         }
         _ => unreachable!("algorithm was validated"),
     })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn read_chunks(reader: &mut impl Read, mut update: impl FnMut(&[u8])) -> std::io::Result<()> {

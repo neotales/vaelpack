@@ -112,11 +112,12 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
             "relationshipType": "DESCRIBES",
             "relatedSpdxElement": id
         }));
+        let sha1_hex = hex_lower(&sha1.finalize());
         entries.push(serde_json::json!({
             "SPDXID": id,
             "fileName": format!("./{file}"),
             "checksums": [
-                {"algorithm": "SHA1", "checksumValue": format!("{:x}", sha1.finalize())},
+                {"algorithm": "SHA1", "checksumValue": sha1_hex},
                 {"algorithm": "SHA256", "checksumValue": sha256}
             ],
             "licenseConcluded": "NOASSERTION",
@@ -138,6 +139,15 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), Box<dyn std:
     write_document(&document, &output)?;
     eprintln!("experimental SBOM WIP: file inventory only; conformance not verified");
     Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn valid_metadata(name: &str, namespace: &str, author: &str, created: &str) -> bool {

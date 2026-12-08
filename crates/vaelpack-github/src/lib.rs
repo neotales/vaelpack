@@ -137,7 +137,7 @@ pub fn plan(inputs: &Inputs) -> Result<Plan, Error> {
         assets.push(Asset {
             name: name.into(),
             size,
-            sha256: format!("{:x}", hash.finalize()),
+            sha256: hex_lower(&hash.finalize()),
         });
     }
     Ok(Plan {
@@ -430,7 +430,16 @@ pub fn snapshot_in(
         metadata: reconcile::Snapshot {
             name,
             size,
-            sha256: format!("{:x}", hash.finalize()),
+            sha256: hex_lower(&hash.finalize()),
         },
     })
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

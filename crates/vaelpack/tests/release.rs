@@ -4408,7 +4408,10 @@ fn pacman_matrix_interoperability() {
             .unwrap()
             .map(|file| {
                 let file = file.unwrap();
-                (file.metadata.path, file.content)
+                (
+                    file.metadata.path().clone(),
+                    file.content().unwrap().to_vec(),
+                )
             })
             .collect();
         assert_eq!(
@@ -7910,7 +7913,10 @@ fn deb_and_rpm_matrix_share_target_specific_artifacts() {
             .unwrap()
             .map(|file| {
                 let file = file.unwrap();
-                (file.metadata.path, file.content)
+                (
+                    file.metadata.path().clone(),
+                    file.content().unwrap().to_vec(),
+                )
             })
             .collect();
         assert_eq!(files.len(), 2);
@@ -7990,7 +7996,7 @@ fn rpm_matrix_packages_are_target_specific_and_preflighted() {
             .unwrap()
             .map(|f| {
                 let f = f.unwrap();
-                (f.metadata.path, f.content)
+                (f.metadata.path().clone(), f.content().unwrap().to_vec())
             })
             .collect();
         assert_eq!(files.len(), 2);
