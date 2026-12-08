@@ -16,6 +16,7 @@ pub mod docker;
 pub(crate) mod exec;
 pub mod flatpak;
 pub mod js_config;
+pub mod macos_pkg;
 pub mod msi;
 pub mod msix;
 mod npm;
@@ -237,7 +238,7 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("msix", true),
     ("appx", true),
     ("npm", true),
-    ("macos-pkg", false),
+    ("macos-pkg", true),
     ("nuget", true),
     ("cargo-binstall", true),
     ("docker", true),
@@ -469,6 +470,9 @@ pub struct Package {
     /// Vaelget `.vpkg` package metadata (`vpkg` / `ngp`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpkg: Option<vpkg::VpkgMetadata>,
+    /// macOS `.pkg` installer metadata (`macos-pkg`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_pkg: Option<macos_pkg::MacosPkgMetadata>,
     /// Optional Go `text/template` filename override (`GoReleaser` Pro).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_template: Option<String>,
@@ -562,13 +566,17 @@ pub struct RemoteInstallerMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrewMetadata {
-    /// Public HTTPS archive URL with a restricted ASCII path.
+    /// Public HTTPS archive URL with a restricted ASCII path (single-platform mode).
+    #[serde(default)]
     pub url: String,
-    /// Author-supplied SHA-256, as 64 hexadecimal digits.
+    /// Author-supplied SHA-256, as 64 hexadecimal digits (single-platform mode).
+    #[serde(default)]
     pub sha256: String,
-    /// Target operating system: `macos` or `linux`.
+    /// Target operating system: `macos` or `linux` (single-platform mode).
+    #[serde(default)]
     pub os: String,
-    /// Target architecture: `x86_64` or `arm64`.
+    /// Target architecture: `x86_64` or `arm64` (single-platform mode).
+    #[serde(default)]
     pub arch: String,
     /// Executable filename at the extracted archive root.
     pub bin: String,
@@ -578,6 +586,9 @@ pub struct BrewMetadata {
     pub homepage: String,
     /// Single-line printable license identifier.
     pub license: String,
+    /// Multi-platform entries emitting `on_macos` / `on_linux` + `on_arm` / `on_intel` blocks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<BrewPlatformSpec>,
     /// Optional Homebrew kind (`"formula"` default or `"cask"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
@@ -590,6 +601,19 @@ pub struct BrewMetadata {
     /// Optional Homebrew `caveats` text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caveats: Option<String>,
+}
+/// One platform archive entry in a multi-platform Homebrew formula.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrewPlatformSpec {
+    /// Public HTTPS `.tar.gz` or `.zip` archive URL.
+    pub url: String,
+    /// Author-supplied SHA-256 hex digest (64 hex chars).
+    pub sha256: String,
+    /// Target OS: `macos` or `linux`.
+    pub os: String,
+    /// Target architecture: `x86_64` or `arm64`.
+    pub arch: String,
 }
 /// Metadata for one `WinGet` installer. URL reachability and the supplied digest
 /// are not verified; no installer is downloaded, run, or published.
@@ -620,14 +644,50 @@ pub struct WingetMetadata {
     pub license: String,
     /// Short description: 3–256 printable ASCII bytes, not whitespace-only.
     pub description: String,
-    /// Public HTTPS installer URL; no DNS lookup is performed.
+    /// Public HTTPS installer URL; no DNS lookup is performed (singleton mode).
+    #[serde(default)]
     pub url: String,
-    /// Author-supplied SHA256, exactly 64 hexadecimal digits, not verified.
+    /// Author-supplied SHA256, exactly 64 hexadecimal digits, not verified (singleton mode).
+    #[serde(default)]
     pub sha256: String,
-    /// Author-asserted Windows architecture: `x86`, `x64`, `arm`, or `arm64`.
+    /// Author-asserted Windows architecture: `x86`, `x64`, `arm`, or `arm64` (singleton mode).
+    #[serde(default)]
     pub architecture: String,
-    /// Author-asserted installer type: `exe`, `msi`, `msix`, or `appx`.
+    /// Author-asserted installer type: `exe`, `msi`, `msix`, or `appx` (singleton mode).
+    #[serde(default)]
     pub installer_type: String,
+    /// Multi-installer list; when non-empty, emits multi-file `WinGet` 1.10 manifests
+    /// (`<id>.yaml`, `<id>.installer.yaml`, and `<id>.locale.<locale>.yaml`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installers: Vec<WingetInstallerEntry>,
+    /// Optional project homepage URL (`PackageUrl` in defaultLocale manifest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub homepage: Option<String>,
+    /// Optional publisher URL (`PublisherUrl` in defaultLocale manifest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_url: Option<String>,
+    /// Optional search tags (`Tags` in defaultLocale manifest).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+/// One installer entry in a multi-file `WinGet` 1.10 manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WingetInstallerEntry {
+    /// Windows architecture: `x86`, `x64`, `arm`, or `arm64`.
+    pub architecture: String,
+    /// Installer type: `exe`, `msi`, `msix`, `appx`, `zip`, or `portable`.
+    pub installer_type: String,
+    /// Public HTTPS installer URL.
+    pub url: String,
+    /// Author-supplied SHA-256 hex digest (64 hex chars).
+    pub sha256: String,
+    /// Relative executable path inside a ZIP installer (`NestedInstallerFiles`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_installer_relative_file_path: Option<String>,
+    /// Portable CLI command alias inside a ZIP/portable installer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portable_command_alias: Option<String>,
 }
 /// Metadata for an existing public ZIP release asset. No asset is fetched or uploaded.
 ///
@@ -647,12 +707,18 @@ pub struct WingetMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoopMetadata {
-    /// Public HTTPS ZIP URL without user information, query, or fragment.
+    /// Public HTTPS ZIP URL without user information, query, or fragment (single-arch mode).
+    #[serde(default)]
     pub url: String,
     /// Author-supplied SHA256 digest, exactly 64 hexadecimal digits; not verified locally.
+    #[serde(default)]
     pub sha256: String,
-    /// Scoop architecture: `32bit`, `64bit`, or `arm64`.
+    /// Scoop architecture: `32bit`, `64bit`, or `arm64` (single-arch mode).
+    #[serde(default)]
     pub architecture: String,
+    /// Multi-architecture map keyed by `32bit`, `64bit`, or `arm64`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub architectures: BTreeMap<String, ScoopArchSpec>,
     /// Executable filename at the archive root, without an alias.
     pub bin: String,
     /// Single-line description.
@@ -661,6 +727,24 @@ pub struct ScoopMetadata {
     pub homepage: String,
     /// Single-line license identifier.
     pub license: String,
+    /// Optional Scoop `checkver.url` for automated version tracking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkver_url: Option<String>,
+    /// Optional Scoop `autoupdate.url` template (e.g. `https://.../app-$version.zip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autoupdate_url: Option<String>,
+}
+/// Per-architecture ZIP download specification for a Scoop bucket manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScoopArchSpec {
+    /// Public HTTPS ZIP URL.
+    pub url: String,
+    /// Author-supplied SHA-256 hex digest (64 hex chars).
+    pub sha256: String,
+    /// Optional executable filename override (defaults to `ScoopMetadata.bin`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
 }
 /// npm runtime platform and command name, asserted by the package author.
 ///
@@ -1520,6 +1604,7 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
                     | "pacman"
                     | "vpkg"
                     | "ngp"
+                    | "macos-pkg"
                     | "npm"
                     | "cargo-binstall"
                     | "install.sh"
@@ -3869,6 +3954,8 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
         format!("{}-{}-port.tar.gz", plan.project.name, plan.project.version)
     } else if matches!(package.format.as_str(), "vpkg" | "ngp") {
         vpkg::output_filename(plan, package)?
+    } else if package.format == "macos-pkg" {
+        macos_pkg::output_filename(plan, package)?
     } else if let Some(target) = &package.target {
         format!(
             "{}-{}-{}-{}.{}",
@@ -3952,6 +4039,7 @@ fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> 
                     | "ports"
                     | "vpkg"
                     | "ngp"
+                    | "macos-pkg"
                     | "msi"
                     | "wix"
                     | "msix"
@@ -3981,6 +4069,7 @@ fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> 
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_output_paths(plan: &Plan, package_preflight: bool) -> Result<(), Error> {
     let mut paths = std::collections::HashSet::new();
     let matrix = has_matrix(plan);
@@ -4002,6 +4091,9 @@ fn validate_output_paths(plan: &Plan, package_preflight: bool) -> Result<(), Err
         }
         if matches!(package.format.as_str(), "vpkg" | "ngp") {
             vpkg::validate(plan, package)?;
+        }
+        if package.format == "macos-pkg" {
+            macos_pkg::validate(package)?;
         }
         let key = package_filename(plan, package)?;
         if !outputs.insert(key) {
@@ -4447,6 +4539,8 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
             )?;
         } else if matches!(package.format.as_str(), "vpkg" | "ngp") {
             vpkg::write(&dest, plan, package, &paths)?;
+        } else if package.format == "macos-pkg" {
+            macos_pkg::write(&dest, plan, package, &paths)?;
         } else if package.format == "brew" {
             brew::write(&dest, plan, package)?;
         } else if package.format == "winget" {

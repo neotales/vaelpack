@@ -443,6 +443,29 @@ export interface VpkgMetadata {
   install?: Record<string, unknown>;
 }
 
+export interface MacosPkgMetadata {
+  /** Reverse-DNS package identifier (e.g. "dev.neotales.myapp"). */
+  identifier: string;
+  /** Target macOS installation prefix (defaults to "/usr/local/bin"). */
+  installLocation?: string;
+  /** Installer UI display title (defaults to project.name). */
+  title?: string;
+  /** Minimum macOS version (e.g. "13.0"). */
+  minOsVersion?: string;
+  /** Allowed host architectures ("arm64", "x86_64"). */
+  hostArchitectures?: Array<"arm64" | "x86_64">;
+  /** Optional preinstall script file path. */
+  preinstall?: string;
+  /** Optional postinstall script file path. */
+  postinstall?: string;
+  /** Optional Apple Developer ID Installer signing identity (pkgbuild mode). */
+  signIdentity?: string;
+  /** "bundle" (default, cross-platform .pkg.tar.gz with Distribution.xml + PackageInfo) or "pkgbuild" (macOS native .pkg). */
+  mode?: "bundle" | "pkgbuild";
+  pkgbuildBinary?: string;
+  productbuildBinary?: string;
+}
+
 export type PackageFormat =
   | "tar"
   | "tar.gz"
@@ -470,6 +493,7 @@ export type PackageFormat =
   | "ports"
   | "vpkg"
   | "ngp"
+  | "macos-pkg"
   | "docker"
   | "oci"
   | "npm"
@@ -499,6 +523,7 @@ export interface PackageConfig {
   brew?: BrewMetadata;
   ports?: PortsMetadata;
   vpkg?: VpkgMetadata;
+  macosPkg?: MacosPkgMetadata;
   docker?: DockerMetadata;
   npm?: NpmMetadata;
   nuget?: NugetMetadata;

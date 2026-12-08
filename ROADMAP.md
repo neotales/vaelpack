@@ -11,7 +11,7 @@ configuration alongside TOML and YAML.
 - [x] Existing archives (`tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip`), installers (`install.sh`, `install.ps1`, `remote-sh`), packages (`deb`, `rpm`, `pacman`, `winget`, `scoop`, `brew`, `npm`, `nuget`, `cargo-binstall`), checksums, GPG signing, GitHub dry-run, SPDX SBOM, TUI, and optional GUI feature
 
 ### M2 — VaelJS (`vaeljs-lite-core`) First-Class `vpack.ts` / `vpack.js`
-- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.5`)
+- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.9`)
 - [x] First-class `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs` evaluation with `defineConfig`, async config factories `(ctx) => config`, relative TS/JS imports, and `vael:*` builtins
 - [x] Lifecycle hooks (`amendPlan`, `beforeBuild`, `afterBuild`, `beforePackage`, `afterPackage`)
 - [x] Idiomatic camelCase + plural TS/JS schema normalization alongside TOML/YAML schema 1
@@ -44,18 +44,19 @@ configuration alongside TOML and YAML.
 
 ### M5 — Core Milestone Formats: Windows & Linux
 - [x] `msi` / `wix` (WiX v4 `.wxs` authoring + optional `wix build` invocation)
-- [x] `winget` (WinGet 1.10 manifest)
+- [x] `winget` (WinGet 1.10 singleton + multi-file `version`/`installer`/`locale` manifests)
 - [x] `choco` / `chocolatey` (`.nuspec`, `tools/chocolateyinstall.ps1`, `tools/VERIFICATION.txt`, pure-Rust `.nupkg`)
 - [x] `msix` / `appx` (`AppxManifest.xml` + pure-Rust OPC `.msix`/`.appx` package + optional `makeappx`)
 - [x] `deb` (single + target matrix pure-Rust `.deb`)
 - [x] `flatpak` (Flatpak YAML manifest, `.desktop`, AppStream `.metainfo.xml`, optional `flatpak-builder`)
 - [x] `rpm` (single + target matrix pure-Rust `.rpm`)
-- [x] `scoop` (Scoop bucket manifest)
+- [x] `scoop` (Scoop single + multi-architecture bucket manifest with `checkver` & `autoupdate`)
 - [x] `remote-ps1` (HTTPS SHA-256 verified PowerShell installer)
 
 ### M6 — Core Milestone Formats: Containers, macOS, BSD & Arch
 - [x] `docker` / `oci` (pure-Rust OCI Image Layout v1.1 tarball, `Dockerfile` emission, and optional `docker buildx`)
-- [x] `brew` (Homebrew Formula + Homebrew Cask)
+- [x] `brew` (Homebrew single + multi-platform `on_macos`/`on_linux` Formula + Homebrew Cask)
+- [x] `macos-pkg` (macOS `Distribution.xml` + `PackageInfo` staging bundle + `pkgbuild`/`productbuild`)
 - [x] `ports` (FreeBSD Ports `Makefile`, `distinfo`, `pkg-descr`, `pkg-plist`)
 - [x] `pacman` (`makepkg`, pure-Rust `native` `.pkg.tar.gz`, and AUR `PKGBUILD` + `.SRCINFO`)
 - [x] `npm` (single + target matrix `.tgz`)
@@ -64,7 +65,8 @@ configuration alongside TOML and YAML.
 - [x] Separate zero-bloat `vpack-notify` crate/CLI (extractable to its own repository)
 - [x] Announcement providers: Slack, Discord, Microsoft Teams, Mattermost, Mastodon, Bluesky, Telegram, Generic Webhook (`ureq` + `rustls`, `--dry-run`, `--payload`)
 - [x] `vpack announce` bridge to `vpack-notify`
-- [x] Forge release publishers in `vpack-github`: GitHub, GitLab, Gitea, Forgejo (dry-run + real HTTPS REST API upload)
+- [x] Forge release publishers in `vaelpack-github`: GitHub, GitLab, Gitea, Forgejo (dry-run + real HTTPS REST API upload)
+- [x] Unified `vpack release` orchestrator and `vpack publish --to git-repo` (Homebrew Tap / Scoop Bucket / WinGet / AUR commit publisher)
 
 ### M8 — Verification, Binary Size Audit & Documentation
 - [x] Full workspace `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`

@@ -94,23 +94,25 @@ pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
         if !identifier(&metadata.bin) || !metadata.bin.to_ascii_lowercase().ends_with(".exe") {
             return Err("scoop bin must be a safe non-device .exe filename".into());
         }
-        if !matches!(metadata.architecture.as_str(), "32bit" | "64bit" | "arm64") {
-            return Err("scoop architecture must be 32bit, 64bit, or arm64".into());
-        }
-        if !public_url(&metadata.url) {
-            return Err("scoop url must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
-        }
-        if !Path::new(&metadata.url)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
-            return Err("scoop url must name a ZIP archive".into());
+        if metadata.architectures.is_empty() {
+            validate_scoop_arch(&metadata.architecture, &metadata.url, &metadata.sha256)?;
+        } else {
+            for (arch, spec) in &metadata.architectures {
+                validate_scoop_arch(arch, &spec.url, &spec.sha256)?;
+                if let Some(bin) = &spec.bin
+                    && (!identifier(bin) || !bin.to_ascii_lowercase().ends_with(".exe"))
+                {
+                    return Err("scoop bin must be a safe non-device .exe filename".into());
+                }
+            }
         }
         if !public_url(&metadata.homepage) {
             return Err("scoop homepage must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
         }
-        if metadata.sha256.len() != 64 || !metadata.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("scoop sha256 must contain 64 hexadecimal digits".into());
+        if let Some(checkver_url) = &metadata.checkver_url
+            && !public_url(checkver_url)
+        {
+            return Err("scoop checkver_url must be a public HTTPS URL".into());
         }
         if !line(&metadata.description) {
             return Err(
@@ -128,20 +130,76 @@ pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
     Ok(())
 }
 
+fn validate_scoop_arch(arch: &str, url: &str, sha256: &str) -> Result<(), Error> {
+    if !matches!(arch, "32bit" | "64bit" | "arm64") {
+        return Err("scoop architecture must be 32bit, 64bit, or arm64".into());
+    }
+    if !public_url(url) {
+        return Err("scoop url must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
+    }
+    if !Path::new(url)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+    {
+        return Err("scoop url must name a ZIP archive".into());
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("scoop sha256 must contain 64 hexadecimal digits".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn write(output: &Path, version: &str, metadata: &ScoopMetadata) -> Result<(), Error> {
-    let data = serde_json::json!({
-        "version": version,
-        "description": metadata.description,
-        "homepage": metadata.homepage,
-        "license": metadata.license,
-        "architecture": {
-            &metadata.architecture: {
+    let mut arch_map = serde_json::Map::new();
+    if metadata.architectures.is_empty() {
+        arch_map.insert(
+            metadata.architecture.clone(),
+            serde_json::json!({
                 "url": metadata.url,
                 "hash": metadata.sha256,
                 "bin": metadata.bin
-            }
+            }),
+        );
+    } else {
+        for (arch, spec) in &metadata.architectures {
+            let bin = spec.bin.as_deref().unwrap_or(&metadata.bin);
+            arch_map.insert(
+                arch.clone(),
+                serde_json::json!({
+                    "url": spec.url,
+                    "hash": spec.sha256,
+                    "bin": bin
+                }),
+            );
         }
-    });
+    }
+    let mut root = serde_json::Map::new();
+    root.insert("version".into(), serde_json::json!(version));
+    root.insert(
+        "description".into(),
+        serde_json::json!(metadata.description),
+    );
+    root.insert("homepage".into(), serde_json::json!(metadata.homepage));
+    root.insert("license".into(), serde_json::json!(metadata.license));
+    root.insert("architecture".into(), serde_json::Value::Object(arch_map));
+    if let Some(checkver_url) = &metadata.checkver_url {
+        root.insert(
+            "checkver".into(),
+            serde_json::json!({
+                "url": checkver_url,
+                "regex": "v?([\\d.]+)"
+            }),
+        );
+    }
+    if let Some(autoupdate_url) = &metadata.autoupdate_url {
+        root.insert(
+            "autoupdate".into(),
+            serde_json::json!({
+                "url": autoupdate_url
+            }),
+        );
+    }
+    let data = serde_json::Value::Object(root);
     let mut temp = tempfile::NamedTempFile::new_in(output.parent().ok_or("invalid scoop output")?)
         .map_err(|e| io("cannot create scoop manifest", output, e))?;
     serde_json::to_writer_pretty(&mut temp, &data).map_err(Error::Json)?;

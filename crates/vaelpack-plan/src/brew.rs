@@ -1,5 +1,5 @@
 use crate::{BrewMetadata, Error, Plan, io, scoop};
-use std::{io::Write, path::Path};
+use std::{fmt::Write as _, io::Write, path::Path};
 
 fn name(value: &str) -> bool {
     !value.is_empty()
@@ -58,30 +58,43 @@ pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
         {
             return Err("invalid brew version".into());
         }
-        if !scoop::public_url(&m.url) {
-            return Err("brew url must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
-        }
-        if !(m.url.ends_with(".tar.gz")
-            || Path::new(&m.url)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
-        {
-            return Err("brew url must name a .tar.gz or ZIP archive".into());
-        }
         if !scoop::public_url(&m.homepage) {
             return Err("brew homepage must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
         }
-        if m.sha256.len() != 64 || !m.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("invalid brew SHA256".into());
-        }
-        if !matches!(m.os.as_str(), "macos" | "linux")
-            || !matches!(m.arch.as_str(), "x86_64" | "arm64")
-        {
-            return Err("invalid brew target".into());
+        if m.platforms.is_empty() {
+            validate_brew_entry(&m.url, &m.sha256, &m.os, &m.arch)?;
+        } else {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in &m.platforms {
+                validate_brew_entry(&entry.url, &entry.sha256, &entry.os, &entry.arch)?;
+                if !seen.insert((entry.os.as_str(), entry.arch.as_str())) {
+                    return Err("duplicate brew platform entry".into());
+                }
+            }
         }
         if !text(&m.description) || !text(&m.license) {
             return Err("invalid brew description or license".into());
         }
+    }
+    Ok(())
+}
+
+fn validate_brew_entry(url: &str, sha256: &str, os: &str, arch: &str) -> Result<(), Error> {
+    if !scoop::public_url(url) {
+        return Err("brew url must use HTTPS with a DNS-style public-name suffix, labels of at most 63 bytes, and an unescaped path; local-only names, IP literals, ports, credentials, queries, and fragments are unsupported".into());
+    }
+    if !(url.ends_with(".tar.gz")
+        || Path::new(url)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip")))
+    {
+        return Err("brew url must name a .tar.gz or ZIP archive".into());
+    }
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid brew SHA256".into());
+    }
+    if !matches!(os, "macos" | "linux") || !matches!(arch, "x86_64" | "arm64") {
+        return Err("invalid brew target".into());
     }
     Ok(())
 }
@@ -91,6 +104,7 @@ fn ruby(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn write(output: &Path, plan: &Plan, package: &crate::Package) -> Result<(), Error> {
     let m: &BrewMetadata = package.brew.as_ref().ok_or("brew requires metadata")?;
     let mut class = String::new();
@@ -127,6 +141,46 @@ pub(crate) fn write(output: &Path, plan: &Plan, package: &crate::Package) -> Res
             ruby(&m.homepage),
         )
         .map_err(|e| io("cannot write brew cask", output, e))?;
+    } else if !m.platforms.is_empty() {
+        let caveats = m.caveats.as_deref().map_or_default(|c| {
+            format!("\n  def caveats\n    <<~EOS\n      {c}\n    EOS\n  end\n")
+        });
+        let test_block = m
+            .test
+            .as_deref()
+            .map_or_default(|t| format!("\n  test do\n    {t}\n  end\n"));
+        let mut platform_blocks = String::new();
+        for os_name in ["macos", "linux"] {
+            let matching: Vec<_> = m.platforms.iter().filter(|p| p.os == os_name).collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let _ = writeln!(platform_blocks, "\n  on_{os_name} do");
+            for entry in matching {
+                let arch_block = if entry.arch == "arm64" {
+                    "on_arm"
+                } else {
+                    "on_intel"
+                };
+                let _ = writeln!(
+                    platform_blocks,
+                    "    {arch_block} do\n      url {}\n      sha256 {}\n    end",
+                    ruby(&entry.url),
+                    ruby(&entry.sha256)
+                );
+            }
+            platform_blocks.push_str("  end\n");
+        }
+        writeln!(
+            temp,
+            "class {class} < Formula\n  desc {}\n  homepage {}\n  version {}\n  license {}\n{platform_blocks}\n  def install\n    bin.install {}\n  end{caveats}{test_block}\nend",
+            ruby(&m.description),
+            ruby(&m.homepage),
+            ruby(&plan.project.version),
+            ruby(&m.license),
+            ruby(&m.bin)
+        )
+        .map_err(|e| io("cannot write multi-platform brew formula", output, e))?;
     } else {
         let os = if m.os == "macos" { "macos" } else { "linux" };
         let caveats = m.caveats.as_deref().map_or_default(|c| {

@@ -3649,9 +3649,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -4907,9 +4907,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.7"
+version = "0.0.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32465baef5154b2a72cd6ad8203e1c0722d1eeb4b5098facfc60b5d5b319d595"
+checksum = "2694c068c97487593080b59e4df8a54f80e9726bee68aa9d31a8f2983380fdb0"
 dependencies = [
  "getrandom 0.4.3",
  "unicode-general-category",
@@ -4918,9 +4918,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.7"
+version = "0.0.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a53e9976c5b2260ffb372bc5946704588b90b21201b23d189a0429469d3830"
+checksum = "51db42a703cad1cebdfbe4ad99da61dd8098e8027c89fdb59fb3c69a551eafe2"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -4933,9 +4933,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.7"
+version = "0.0.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c30c718b0acecca4f28cb15ffcf447e6ba99cbe75c9a890388aa23a0df89eaf6"
+checksum = "c716cf12d4850d7cb80e58bc0a6f90b7044c270f2428ce30b04b03d51bba9187"
 dependencies = [
  "deno_ast",
  "url",
@@ -4943,9 +4943,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.7"
+version = "0.0.0-alpha.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67358b0ba4c133efcd05e4556cf29ab3b7f1a07bdac2c2ce82b21f402b79e96f"
+checksum = "ac370b15dcf3cb6022547f97f8f79a04f8aadd6fe50996b766c659689502f05a"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
