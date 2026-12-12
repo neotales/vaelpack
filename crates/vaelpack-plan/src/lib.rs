@@ -5500,6 +5500,30 @@ pub fn validate_publish_files(files: &[PathBuf], output: &Path) -> Result<(), Er
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn output_path_allows_sealed_root_symlink_but_rejects_user_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir_in("/var").unwrap();
+        let descendant = temp.path().join("descendant");
+        assert!(super::reject_symlink_output_components(&descendant).is_ok());
+
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let user_symlink = temp.path().join("user-link");
+        symlink(&target, &user_symlink).unwrap();
+
+        let parent_symlink_path = user_symlink.join("output");
+        let error = super::reject_symlink_output_components(&parent_symlink_path).unwrap_err();
+        assert_eq!(error.to_string(), "symlink in output path is unsupported");
+
+        let final_symlink_path = temp.path().join("final-link");
+        symlink(&target, &final_symlink_path).unwrap();
+        let error = super::reject_symlink_output_components(&final_symlink_path).unwrap_err();
+        assert_eq!(error.to_string(), "symlink in output path is unsupported");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn uv_pipe_setup_failure_reaps_the_direct_child() {

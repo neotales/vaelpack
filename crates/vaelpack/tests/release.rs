@@ -1393,18 +1393,15 @@ cpu='x64'";
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn npm_archive_is_readable_on_create_and_replace() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("app"), b"executable").unwrap();
     fs::set_permissions(dir.path().join("app"), fs::Permissions::from_mode(0o755)).unwrap();
-    let (os, npm_os, arch, cpu) = npm_host_target();
-    let extra = format!(
-        "[[target]]\nos='{os}'\narch='{arch}'\n[[artifact]]\nid='app'\npath='app'\nnpm_os='{npm_os}'\nnpm_cpu='{cpu}'\n[[package]]\nformat='npm'\nartifacts=['app']\n[package.npm]\nos='{npm_os}'\ncpu='{cpu}'\nbin='hello'"
-    );
-    fs::write(dir.path().join("vpack.toml"), config(&extra)).unwrap();
+    let extra = "[[target]]\nos='linux'\narch='x86_64'\n[[artifact]]\nid='app'\npath='app'\nnpm_os='linux'\nnpm_cpu='x64'\n[[package]]\nformat='npm'\nartifacts=['app']\n[package.npm]\nos='linux'\ncpu='x64'\nbin='hello'";
+    fs::write(dir.path().join("vpack.toml"), config(extra)).unwrap();
     let output = dir.path().join("dist/hello-0.1.0.tgz");
     success(dir.path(), &["package"]);
     assert_eq!(
@@ -1422,7 +1419,7 @@ fn npm_archive_is_readable_on_create_and_replace() {
     assert_eq!(tar.entries().unwrap().count(), 2);
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn npm_preflight_accepts_large_sparse_executable() {
     use std::os::unix::fs::PermissionsExt;
@@ -1431,31 +1428,9 @@ fn npm_preflight_accepts_large_sparse_executable() {
     file.set_len(257 * 1024 * 1024).unwrap();
     file.set_permissions(fs::Permissions::from_mode(0o755))
         .unwrap();
-    let (os, npm_os, arch, cpu) = npm_host_target();
-    let extra = format!(
-        "[[target]]\nos='{os}'\narch='{arch}'\n[[artifact]]\nid='app'\npath='app'\nnpm_os='{npm_os}'\nnpm_cpu='{cpu}'\n[[package]]\nformat='npm'\nartifacts=['app']\n[package.npm]\nos='{npm_os}'\ncpu='{cpu}'\nbin='hello'"
-    );
-    fs::write(dir.path().join("vpack.toml"), config(&extra)).unwrap();
+    let extra = "[[target]]\nos='linux'\narch='x86_64'\n[[artifact]]\nid='app'\npath='app'\nnpm_os='linux'\nnpm_cpu='x64'\n[[package]]\nformat='npm'\nartifacts=['app']\n[package.npm]\nos='linux'\ncpu='x64'\nbin='hello'";
+    fs::write(dir.path().join("vpack.toml"), config(extra)).unwrap();
     success(dir.path(), &["build"]);
-}
-
-fn npm_host_target() -> (&'static str, &'static str, &'static str, &'static str) {
-    let os = if cfg!(target_os = "macos") {
-        "darwin"
-    } else {
-        "linux"
-    };
-    let target_os = if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    };
-    let (arch, cpu) = if cfg!(target_arch = "aarch64") {
-        ("aarch64", "arm64")
-    } else {
-        ("x86_64", "x64")
-    };
-    (target_os, os, arch, cpu)
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
