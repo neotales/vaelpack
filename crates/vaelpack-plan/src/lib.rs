@@ -5693,7 +5693,8 @@ mod tests {
             "{error}"
         );
         let project_id = super::canonical_identity(&std::fs::canonicalize(&project).unwrap());
-        super::ensure_uv_entry_inside_project(&project, &entry).unwrap();
+        super::ensure_uv_entry_inside_project(&project, &temp.path().join("uvproj/main.py"))
+            .unwrap();
         let outside_entry = temp.path().join("outside.py");
         std::fs::write(&outside_entry, b"").unwrap();
         let error = super::ensure_uv_entry_inside_project(&project, &outside_entry).unwrap_err();
@@ -5704,8 +5705,11 @@ mod tests {
             "{error}"
         );
         let inside_output = temp.path().join("uvproj/out.bin");
-        let error = super::ensure_output_outside_uv_projects(&inside_output, &[project_id.clone()])
-            .unwrap_err();
+        let error = super::ensure_output_outside_uv_projects(
+            &inside_output,
+            std::slice::from_ref(&project_id),
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -5713,8 +5717,60 @@ mod tests {
             "{error}"
         );
         std::fs::create_dir(temp.path().join("other")).unwrap();
-        super::ensure_output_outside_uv_projects(&temp.path().join("other/out.bin"), &[project_id])
-            .unwrap();
+        super::ensure_output_outside_uv_projects(
+            &temp.path().join("other/out.bin"),
+            std::slice::from_ref(&project_id),
+        )
+        .unwrap();
+
+        let error = super::validate_builder_write_destinations(&plan, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("uv builds require a Linux x86_64 host"),
+            "{error}"
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn run_uv_builder_rejects_symlinked_entry_escaping_project() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let outside = temp.path().join("outside.py");
+        std::fs::write(&outside, b"").unwrap();
+        symlink("../outside.py", project.join("escape.py")).unwrap();
+        let scratch = temp.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let executable = temp.path().join("uv");
+        let marker = temp.path().join("marker");
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\n: > '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (mut builder, artifact) = fixture("uv", None, None, None);
+        builder.entry = Some("escape.py".into());
+        builder.uv = Some(super::UvBuilder {
+            project,
+            executable,
+            python: temp.path().join("python"),
+        });
+        let result =
+            super::run_uv_builder(&builder, &artifact, &temp.path().join("out.bin"), &scratch);
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("uv entry must be a file inside the project"),
+            "{error}"
+        );
+        assert!(!marker.exists());
     }
 
     #[cfg(windows)]
