@@ -3351,6 +3351,18 @@ fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
     }
 }
 
+fn is_macos_sealed_root_symlink(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 // Inspect each existing component before any canonicalization or builder runs.
 fn reject_symlink_output_components(absolute: &Path) -> Result<(), Error> {
     use std::path::Component;
@@ -3369,7 +3381,9 @@ fn reject_symlink_output_components(absolute: &Path) -> Result<(), Error> {
                 prefix.push(name);
                 match fs::symlink_metadata(&prefix) {
                     Ok(metadata) => {
-                        if is_symlink_or_reparse(&metadata) {
+                        if is_symlink_or_reparse(&metadata)
+                            && !is_macos_sealed_root_symlink(&prefix)
+                        {
                             return Err("symlink in output path is unsupported".into());
                         }
                         if index + 1 < components.len() && !metadata.is_dir() {
@@ -3402,7 +3416,9 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     };
     for ancestor in absolute.ancestors() {
         match fs::symlink_metadata(ancestor) {
-            Ok(metadata) if is_symlink_or_reparse(&metadata) => {
+            Ok(metadata)
+                if is_symlink_or_reparse(&metadata) && !is_macos_sealed_root_symlink(ancestor) =>
+            {
                 return Err("symlink in output path is unsupported".into());
             }
             Ok(_) => {}
@@ -4369,20 +4385,20 @@ pub fn planned_release_assets_for_run(
     build_missing: bool,
     changelog: Option<&Path>,
 ) -> Result<Vec<PathBuf>, Error> {
-    let installer_destinations: std::collections::HashSet<PathBuf> = plan
+    let copied_installer_sources: std::collections::HashSet<PathBuf> = plan
         .packages
         .iter()
         .filter(|package| package.format.starts_with("install."))
         .flat_map(|package| package.artifacts.iter())
         .filter_map(|id| plan.artifacts.iter().find(|artifact| &artifact.id == id))
-        .map(|artifact| {
+        .filter(|artifact| {
             artifact
                 .path
                 .file_name()
-                .map(|name| plan.dist.join(name))
-                .ok_or_else(|| Error::Invalid("invalid artifact filename".into()))
+                .is_some_and(|name| artifact.path != plan.dist.join(name))
         })
-        .collect::<Result<_, Error>>()?;
+        .map(|artifact| artifact.path.clone())
+        .collect();
     let mut package_files = Vec::new();
     for package in &plan.packages {
         if package.format.starts_with("install.") {
@@ -4487,17 +4503,7 @@ pub fn planned_release_assets_for_run(
             if artifact.path.starts_with(&plan.dist)
                 && (artifact.rebuild || !artifact.path.is_file())
                 && !result.contains(&artifact.path)
-                && !installer_destinations.contains(
-                    &plan.dist.join(
-                        artifact
-                            .path
-                            .file_name()
-                            .ok_or("invalid artifact filename")?,
-                    ),
-                )
-                && !(installer_destinations.contains(&artifact.path)
-                    && !artifact.rebuild
-                    && artifact.path.is_file())
+                && !copied_installer_sources.contains(&artifact.path)
             {
                 result.push(artifact.path.clone());
             }

@@ -40,9 +40,18 @@ fn all_ten_builders_generate_expected_argv_and_aliases() {
         Path::new("out/app"),
         Path::new("tmp/sea-config.json"),
         None,
-    )
-    .unwrap();
-    assert_eq!(sea.argv[0], "node");
+    );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let sea = sea.unwrap();
+        assert_eq!(sea.argv[0], "node");
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    assert!(
+        sea.unwrap_err()
+            .to_string()
+            .contains("Node SEA builds support only Linux x86_64 hosts")
+    );
 
     // Flags and custom env deserialize cleanly
     let flagged: vaelpack_plan::Builder = serde_json::from_str(

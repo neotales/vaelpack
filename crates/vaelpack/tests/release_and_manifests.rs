@@ -162,6 +162,64 @@ artifacts = 'all'
     }
 }
 
+#[cfg(feature = "quickjs")]
+#[test]
+fn installer_source_does_not_hide_unrelated_same_basename_built_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("input")).unwrap();
+    fs::write(root.join("input/app.bin"), "installer payload").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'installer-app'
+path = 'input/app.bin'
+[[artifact]]
+id = 'other-app'
+path = 'dist/sub/app.bin'
+rebuild = true
+[artifact.build]
+tool = 'command'
+argv = 'cp input/app.bin {out}'
+[[package]]
+format = 'install.sh'
+artifacts = ['installer-app']
+",
+    )
+    .unwrap();
+
+    let mut observed = Vec::new();
+    for args in [&["release", "--dry-run"][..], &["release"][..]] {
+        let out = run_vpack(root, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let outputs = summary["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for required in ["dist/app.bin", "dist/sub/app.bin"] {
+            assert!(
+                outputs.iter().any(|path| path.ends_with(required)),
+                "{outputs:?}"
+            );
+        }
+        observed.push(outputs);
+    }
+    assert_eq!(observed[0], observed[1]);
+}
+
 #[test]
 fn renamed_checksum_does_not_reserve_default_name() {
     let dir = tempfile::tempdir().unwrap();
