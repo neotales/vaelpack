@@ -3386,8 +3386,19 @@ fn reject_symlink_output_components(absolute: &Path) -> Result<(), Error> {
                         {
                             return Err("symlink in output path is unsupported".into());
                         }
-                        if index + 1 < components.len() && !metadata.is_dir() {
-                            return Err("output path crosses a non-directory".into());
+                        if index + 1 < components.len() {
+                            let is_dir = if is_macos_sealed_root_symlink(&prefix) {
+                                fs::metadata(&prefix)
+                                    .map_err(|error| {
+                                        io("cannot inspect output path", &prefix, error)
+                                    })?
+                                    .is_dir()
+                            } else {
+                                metadata.is_dir()
+                            };
+                            if !is_dir {
+                                return Err("output path crosses a non-directory".into());
+                            }
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,

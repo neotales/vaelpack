@@ -170,27 +170,23 @@ fn installer_source_does_not_hide_unrelated_same_basename_built_artifact() {
     fs::create_dir(root.join("input")).unwrap();
     fs::write(root.join("input/app.bin"), "installer payload").unwrap();
     fs::write(
-        root.join("vpack.toml"),
-        r"
-schema = 1
-dist = 'dist'
-[project]
-name = 'example'
-version = '1.0.0'
-[[artifact]]
-id = 'installer-app'
-path = 'input/app.bin'
-[[artifact]]
-id = 'other-app'
-path = 'dist/sub/app.bin'
-rebuild = true
-[artifact.build]
-tool = 'command'
-argv = 'cp input/app.bin {out}'
-[[package]]
-format = 'install.sh'
-artifacts = ['installer-app']
-",
+        root.join("vpack.js"),
+        r#"
+export default defineConfig({
+  dist: "dist",
+  project: { name: "example", version: "1.0.0" },
+  artifacts: [
+    { id: "installer-app", path: "input/app.bin" },
+    {
+      id: "other-app",
+      path: "dist/sub/app.bin",
+      rebuild: true,
+      build: { run(ctx) { ctx.writeText(ctx.output, "other payload"); } },
+    },
+  ],
+  packages: [{ format: "install.sh", artifacts: ["installer-app"] }],
+});
+"#,
     )
     .unwrap();
 
@@ -211,7 +207,9 @@ artifacts = ['installer-app']
             .collect::<Vec<_>>();
         for required in ["dist/app.bin", "dist/sub/app.bin"] {
             assert!(
-                outputs.iter().any(|path| path.ends_with(required)),
+                outputs
+                    .iter()
+                    .any(|path| path.replace('\\', "/").ends_with(required)),
                 "{outputs:?}"
             );
         }
