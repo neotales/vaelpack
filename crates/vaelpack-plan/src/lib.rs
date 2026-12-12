@@ -5616,6 +5616,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn uv_containment_rejects_differently_cased_windows_output() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("UvProj");
         std::fs::create_dir(&project).unwrap();
@@ -5625,14 +5627,12 @@ mod tests {
         std::fs::write(&entry, b"").unwrap();
         std::fs::write(&executable, b"").unwrap();
         std::fs::write(&python, b"").unwrap();
-        use std::os::windows::ffi::{OsStrExt, OsStringExt};
         let differently_cased_temp = std::ffi::OsString::from_wide(
             &std::env::temp_dir()
                 .as_os_str()
                 .encode_wide()
                 .map(|unit| {
-                    if unit <= u16::from(u8::MAX) {
-                        let byte = unit as u8;
+                    if let Ok(byte) = u8::try_from(unit) {
                         if byte.is_ascii_lowercase() {
                             u16::from(byte.to_ascii_uppercase())
                         } else if byte.is_ascii_uppercase() {
@@ -5646,21 +5646,29 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         );
-        let plan: super::Plan = serde_json::from_value(serde_json::json!({
-            "schema": 1,
-            "project": {"name": "test", "version": "1.0.0"},
-            "dist": temp.path().join("dist"),
-            "artifact": [{
-                "id": "app",
-                "path": temp.path().join("uvproj/out.bin"),
-                "build": {
-                    "tool": "uv",
-                    "entry": entry,
-                    "uv": {"project": differently_cased_temp, "executable": executable, "python": python}
+        let mut plan: super::Plan = serde_json::from_value(serde_json::json!({
+           "schema": 1,
+           "project": {"name": "test", "version": "1.0.0"},
+           "dist": temp.path().join("dist"),
+           "artifact": [{
+               "id": "app",
+               "path": temp.path().join("uvproj/out.bin"),
+               "build": {
+                   "tool": "uv",
+                   "entry": entry,
+                    "uv": {"project": "", "executable": executable, "python": python}
                 }
             }]
         }))
         .unwrap();
+        plan.artifacts[0]
+            .build
+            .as_mut()
+            .unwrap()
+            .uv
+            .as_mut()
+            .unwrap()
+            .project = std::path::PathBuf::from(differently_cased_temp);
         let error = super::validated_build_temp_root(&plan).unwrap_err();
         assert!(
             error
