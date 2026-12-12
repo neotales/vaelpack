@@ -6015,12 +6015,8 @@ fn windows_build_package_and_matrix_isolation() {
     success(dir.path(), &["package"]);
     success(dir.path(), &["package"]);
     assert_eq!(fs::read(dir.path().join("built")).unwrap(), b"fixture");
-    fs::write(dir.path().join("source-windows-x86_64"), b"payload-x86_64").unwrap();
-    fs::write(
-        dir.path().join("source-windows-aarch64"),
-        b"payload-aarch64",
-    )
-    .unwrap();
+    fs::write(dir.path().join("built-windows-x86_64"), b"payload-x86_64").unwrap();
+    fs::write(dir.path().join("built-windows-aarch64"), b"payload-aarch64").unwrap();
     fs::write(
         dir.path().join("vpack.toml"),
         config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[[package]]\nformat='zip'\nartifacts=['a']"),
@@ -6052,10 +6048,10 @@ fn windows_build_package_and_matrix_isolation() {
     #[cfg(feature = "quickjs")]
     {
         let script = tempfile::tempdir().unwrap();
-        fs::write(script.path().join("vpack.js"), "export default { targets: [{os:'windows',arch:'x86_64'},{os:'windows',arch:'aarch64'}], artifacts: [{id:'a',path:'built-{os}-{arch}',matrix:true,build:{run(ctx){ctx.writeText(ctx.output, `script-${ctx.target.arch}`)}}}], packages:[{format:'zip',artifacts:['a']}] };").unwrap();
+        fs::write(script.path().join("vpack.js"), "export default defineConfig({ project: { name: 'hello', version: '0.1.0' }, dist: 'dist', targets: [{ os: 'windows', arch: 'amd64' }, { os: 'windows', arch: 'arm64' }], artifacts: [{ id: 'a', path: 'built-{os}-{arch}', matrix: true, build: { run(ctx) { ctx.writeText(ctx.output, `script-${ctx.target.arch}`); } } }], packages: [{ format: 'zip', artifacts: ['a'] }] });").unwrap();
         success(script.path(), &["build"]);
         success(script.path(), &["package"]);
-        for arch in ["x86_64", "aarch64"] {
+        for arch in ["amd64", "arm64"] {
             let package = script
                 .path()
                 .join(format!("dist/hello-0.1.0-windows-{arch}.zip"));
@@ -6067,15 +6063,17 @@ fn windows_build_package_and_matrix_isolation() {
                 .unwrap()
                 .read_to_string(&mut contents)
                 .unwrap();
-            assert!(contents.contains(arch));
+            assert_eq!(contents, format!("script-{arch}"));
         }
     }
 
     let rejection = tempfile::tempdir().unwrap();
     fs::write(rejection.path().join("marker-source"), b"marker").unwrap();
+    fs::write(rejection.path().join("app-windows-x86_64"), b"app-x86_64").unwrap();
+    fs::write(rejection.path().join("app-windows-aarch64"), b"app-aarch64").unwrap();
     fs::write(
         rejection.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[artifact]]\nid='collision'\npath='dist/HELLO-0.1.0-windows-aarch64.zip'\n[[artifact]]\nid='build'\npath='marker.txt'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']\n"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[artifact]]\nid='collision'\npath='dist/HELLO-0.1.0-windows-aarch64.zip'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']\n"),
     )
     .unwrap();
     let result = run(rejection.path(), &["package"]);
@@ -6087,7 +6085,7 @@ fn windows_build_package_and_matrix_isolation() {
     assert!(!rejection.path().join("marker.txt").exists());
     assert!(!rejection.path().join("dist").exists());
 
-    fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
+    fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n")).unwrap();
     let result = run(rejection.path(), &["build"]);
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate artifact output path"));
