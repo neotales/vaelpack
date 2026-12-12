@@ -74,7 +74,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             assets: files.clone(),
         };
         if dry_run {
-            let plan = vaelpack_github::plan(&inputs)?;
             let base = api_base.unwrap_or("https://api.github.com");
             if !base.starts_with("https://")
                 || base[8..].is_empty()
@@ -83,6 +82,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("API base URL must use HTTPS".into());
             }
+            let plan = vaelpack_github::plan(&inputs)?;
             let body = notes_file.map(std::fs::read_to_string).transpose()?;
             let endpoint = format!(
                 "{}/repos/{}/{}/releases",

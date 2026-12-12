@@ -4408,7 +4408,13 @@ pub fn planned_release_assets_for_run(
                     package_files.push(dest);
                 } else if build_missing
                     && (artifact.rebuild || !artifact.path.is_file())
-                    && artifact.path.starts_with(&plan.dist)
+                    && artifact.path
+                        == plan.dist.join(
+                            artifact
+                                .path
+                                .file_name()
+                                .ok_or("invalid artifact filename")?,
+                        )
                     && !package_files.contains(&artifact.path)
                 {
                     package_files.push(artifact.path.clone());
@@ -4481,6 +4487,14 @@ pub fn planned_release_assets_for_run(
             if artifact.path.starts_with(&plan.dist)
                 && (artifact.rebuild || !artifact.path.is_file())
                 && !result.contains(&artifact.path)
+                && !installer_destinations.contains(
+                    &plan.dist.join(
+                        artifact
+                            .path
+                            .file_name()
+                            .ok_or("invalid artifact filename")?,
+                    ),
+                )
                 && !(installer_destinations.contains(&artifact.path)
                     && !artifact.rebuild
                     && artifact.path.is_file())
@@ -5050,7 +5064,14 @@ fn package_with_outputs_inner(
             .flat_map(|package| package.artifacts.iter())
             .filter_map(|id| artifacts.get(id.as_str()))
             .filter(|artifact| {
-                artifact.path.starts_with(&plan.dist) && built_outputs.contains(&artifact.path)
+                built_outputs.contains(&artifact.path)
+                    && artifact.path
+                        == plan.dist.join(
+                            artifact
+                                .path
+                                .file_name()
+                                .expect("validated artifact filename"),
+                        )
             })
             .map(|artifact| artifact.path.clone())
             .collect()
@@ -5259,6 +5280,31 @@ fn package_with_outputs_inner(
         .into_iter()
         .filter(|path| path.starts_with(&plan.dist))
     {
+        let copied_installer_source = plan.packages.iter().any(|package| {
+            package.format.starts_with("install.")
+                && package.artifacts.iter().any(|id| {
+                    artifacts.get(id.as_str()).is_some_and(|artifact| {
+                        artifact.path == path
+                            && plan.dist.join(
+                                artifact
+                                    .path
+                                    .file_name()
+                                    .expect("validated artifact filename"),
+                            ) != path
+                            && outputs.contains(
+                                &plan.dist.join(
+                                    artifact
+                                        .path
+                                        .file_name()
+                                        .expect("validated artifact filename"),
+                                ),
+                            )
+                    })
+                })
+        });
+        if copied_installer_source {
+            continue;
+        }
         if !outputs.contains(&path) {
             outputs.push(path);
         }

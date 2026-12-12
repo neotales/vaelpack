@@ -514,10 +514,81 @@ export default defineConfig({
     assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"new");
     assert!(root.join("dist/app.bin.sha256").is_file());
     assert!(root.join("dist/app.bin.sig").is_file());
-    assert!(root.join("dist/example-1.0.0.spdx.json").is_file());
+    let sbom: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("dist/example-1.0.0.spdx.json")).unwrap())
+            .unwrap();
+    assert!(
+        sbom["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| { file["fileName"] == "./app.bin" }),
+        "{sbom}"
+    );
     let sums = fs::read_to_string(root.join("dist/SHA256SUMS")).unwrap();
     assert!(sums.contains("app.bin"), "{sums}");
     assert!(sums.contains("install.sh"), "{sums}");
+}
+
+#[cfg(feature = "quickjs")]
+#[test]
+fn rebuilt_nested_installer_payload_is_copied_and_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("dist/sub")).unwrap();
+    fs::write(
+        root.join("vpack.js"),
+        r#"
+export default defineConfig({
+  project: { name: "example", version: "1.0.0" },
+  dist: "dist",
+  artifacts: [{ id: "app", path: "dist/sub/app.bin", rebuild: true, build: {
+    run(ctx) { ctx.writeText(ctx.output, "new"); }
+  } }],
+  packages: [{ format: "install.sh", artifacts: ["app"] }],
+  checksums: { algorithms: ["sha256"], split: true },
+  sbom: { formats: ["spdx"] },
+});
+"#,
+    )
+    .unwrap();
+    let dry = run_vpack(root, &["release", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let live = run_vpack(root, &["release"]);
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(dry["outputs"], live["outputs"]);
+    let app_outputs = live["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|path| path.as_str().unwrap().ends_with("app.bin"))
+        .count();
+    assert_eq!(app_outputs, 1);
+    assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"new");
+    assert!(root.join("dist/app.bin.sha256").is_file());
+    assert!(!root.join("dist/sub/app.bin.sha256").exists());
+    let sums = fs::read_to_string(root.join("dist/SHA256SUMS")).unwrap();
+    assert!(sums.contains("app.bin"), "{sums}");
+    let sbom: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("dist/example-1.0.0.spdx.json")).unwrap())
+            .unwrap();
+    let app_entries = sbom["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|file| file["fileName"] == "./app.bin")
+        .count();
+    assert_eq!(app_entries, 1, "{sbom}");
 }
 
 #[test]

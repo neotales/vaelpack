@@ -58,6 +58,7 @@ export default defineConfig({
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn forge_dry_run_supports_all_forges_and_custom_api_bases() {
     let dir = tempfile::tempdir().unwrap();
     let asset = dir.path().join("demo.tar.gz");
@@ -92,6 +93,12 @@ fn forge_dry_run_supports_all_forges_and_custom_api_bases() {
                 "--dry-run",
             ],
         );
+        #[cfg(not(target_os = "linux"))]
+        if forge == "github" {
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported on this platform"));
+            continue;
+        }
         assert!(
             out.status.success(),
             "publish --to {forge} failed: {}",
@@ -190,6 +197,7 @@ fn github_dry_run_rejects_insecure_api_base_and_shows_live_request_settings() {
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTPS"));
 
+    #[cfg(target_os = "linux")]
     let output = run_vpack(
         dir.path(),
         &[
@@ -217,18 +225,25 @@ fn github_dry_run_rejects_insecure_api_base_and_shows_live_request_settings() {
             "--dry-run",
         ],
     );
+    #[cfg(target_os = "linux")]
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    #[cfg(target_os = "linux")]
     let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    #[cfg(target_os = "linux")]
     assert_eq!(
         result["request"]["endpoint"],
         "https://api.example.invalid/repos/owner/repo/releases"
     );
+    #[cfg(target_os = "linux")]
     assert_eq!(result["request"]["title"], "A title");
+    #[cfg(target_os = "linux")]
     assert_eq!(result["request"]["notes"], "release notes");
+    #[cfg(target_os = "linux")]
     assert_eq!(result["request"]["draft"], true);
+    #[cfg(target_os = "linux")]
     assert_eq!(result["request"]["prerelease"], true);
 }

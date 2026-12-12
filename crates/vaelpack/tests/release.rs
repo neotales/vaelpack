@@ -1559,7 +1559,6 @@ fn npm_native_interoperability() {
     panic!("npm native lane requires Linux x86-64");
 }
 
-#[cfg(unix)]
 const NUGET_PROJECT: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -1753,7 +1752,6 @@ fn nuget_required_project_cases() -> Vec<(String, &'static str)> {
     ]
 }
 
-#[cfg(unix)]
 fn nuget_unsupported_property_cases() -> Vec<(String, &'static str)> {
     vec![
         (
