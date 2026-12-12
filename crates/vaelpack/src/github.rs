@@ -1,10 +1,10 @@
-//! CLI argument parsing for offline GitHub plans and multi-forge (`GitLab`, `Gitea`, `Forgejo`) releases.
+//! CLI argument parsing for GitHub plans and multi-forge releases.
 use std::path::PathBuf;
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
-    let (mut owner, mut repo, mut tag, mut token_env, mut api_base) =
-        (None, None, None, None, None);
+    let (mut owner, mut repo, mut tag, mut token_env, mut api_base, mut title, mut notes_file) =
+        (None, None, None, None, None, None, None);
     let mut to = None;
     let mut dry_run = false;
     let mut draft = false;
@@ -34,6 +34,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--tag" => &mut tag,
             "--token-env" => &mut token_env,
             "--api-base" => &mut api_base,
+            "--title" => &mut title,
+            "--notes-file" => &mut notes_file,
             "--asset" => {
                 files.push(PathBuf::from(value(&mut iter)?));
                 continue;
@@ -50,7 +52,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .any(|v| v.is_none_or(str::is_empty))
         || files.is_empty()
     {
-        return Err("github publishing is not implemented; offline planning requires --to github, --owner, --repo, --tag, --token-env and at least one --asset".into());
+        return Err(
+            "publishing requires --owner, --repo, --tag, --token-env and at least one --asset"
+                .into(),
+        );
     }
     let env_name = token_env.ok_or("missing token environment variable name")?;
     let mut chars = env_name.chars();
@@ -62,22 +67,48 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("invalid token environment variable name".into());
     }
     if target == "github" {
-        if !dry_run {
-            return Err(
-                "GitHub publishing is not implemented; use --dry-run for an offline plan".into(),
-            );
-        }
         let inputs = vaelpack_github::Inputs {
             owner: owner.ok_or("missing owner")?.into(),
             repo: repo.ok_or("missing repo")?.into(),
             tag: tag.ok_or("missing tag")?.into(),
-            assets: files,
+            assets: files.clone(),
         };
-        let plan = vaelpack_github::plan(&inputs)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&plan).map_err(|_| "cannot serialize GitHub plan")?
-        );
+        if dry_run {
+            let plan = vaelpack_github::plan(&inputs)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&plan).map_err(|_| "cannot serialize GitHub plan")?
+            );
+        } else {
+            // Resolve credentials before opening, statting, or hashing any asset.
+            if std::env::var(env_name)
+                .ok()
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                return Err("required API token is not set".into());
+            }
+            let body = notes_file.map(std::fs::read_to_string).transpose()?;
+            let result = vaelpack_github::forge::publish_release(
+                &vaelpack_github::forge::ForgeReleaseRequest {
+                    forge: vaelpack_github::forge::ForgeKind::GitHub,
+                    api_base: api_base.map(str::to_owned),
+                    owner: inputs.owner,
+                    repo: inputs.repo,
+                    tag: inputs.tag,
+                    title: title.map(str::to_owned),
+                    body,
+                    draft,
+                    prerelease,
+                    token_env: env_name.to_owned(),
+                    assets: files,
+                },
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result)
+                    .map_err(|_| "cannot serialize GitHub result")?
+            );
+        }
         return Ok(());
     }
     let forge = vaelpack_github::forge::ForgeKind::parse(target)?;
@@ -87,8 +118,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         owner: owner.ok_or("missing owner")?.to_owned(),
         repo: repo.ok_or("missing repo")?.to_owned(),
         tag: tag.ok_or("missing tag")?.to_owned(),
-        title: None,
-        body: None,
+        title: title.map(str::to_owned),
+        body: notes_file.map(std::fs::read_to_string).transpose()?,
         draft,
         prerelease,
         token_env: env_name.to_owned(),

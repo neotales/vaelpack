@@ -85,7 +85,7 @@ fn dry_run_hashes_only_selected_assets_and_never_needs_token() {
 }
 
 #[test]
-fn real_execution_fails_closed_before_reading_assets() {
+fn missing_token_fails_before_reading_assets_without_echoing_asset_path() {
     let output = Command::new(env!("CARGO_BIN_EXE_vpack"))
         .args([
             "publish",
@@ -106,7 +106,7 @@ fn real_execution_fails_closed_before_reading_assets() {
         .unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("not implemented"));
+    assert!(error.contains("required API token is not set"));
     assert!(!error.contains("nonexistent-secret-path"));
     assert!(!error.contains("TOKEN_NAME"));
 }
@@ -311,7 +311,7 @@ fn help_explains_offline_safety_boundaries() {
         "Concurrent file mutation",
         "not an upload snapshot",
         "Other platforms fail closed",
-        "publishing is not implemented",
+        "publish --to github|gitlab|gitea|forgejo",
     ] {
         assert!(help.contains(text), "missing help text: {text}");
     }

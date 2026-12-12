@@ -5059,7 +5059,7 @@ fn unsupported_features_fail() {
     let result = run(dir.path(), &["publish", "--to", "github"]);
     assert!(!result.status.success());
     let e = String::from_utf8(result.stderr).unwrap();
-    assert!(e.contains("github") && e.contains("not implemented"));
+    assert!(e.contains("requires --owner"));
     let result = run(dir.path(), &["checksum", "--algorithm", "bad", "x"]);
     assert!(!result.status.success());
     assert!(String::from_utf8(result.stderr).unwrap().contains("bad"));

@@ -21,6 +21,21 @@ pub fn run_release(
     let mut publish_dir: Option<PathBuf> = None;
     let mut changelog_out: Option<PathBuf> = None;
     let mut notify_bin: Option<PathBuf> = None;
+    let mut publish_vaelget: Option<PathBuf> = None;
+    let mut vaelget_init = false;
+    let mut vaelget_name = "vaelget".to_owned();
+    let mut vaelget_base_url = None;
+    let mut vaelget_force = false;
+    let mut publish_forge: Option<String> = None;
+    let (mut forge_owner, mut forge_repo, mut forge_tag, mut forge_token_env, mut forge_api_base) =
+        (None, None, None, None, None);
+    let mut forge_draft = false;
+    let mut forge_prerelease = false;
+    let mut publish_git_repo: Option<PathBuf> = None;
+    let mut git_repo_dest = None;
+    let mut git_commit_message = None;
+    let mut git_push = false;
+    let mut git_files = Vec::new();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -54,6 +69,42 @@ pub fn run_release(
                     args.next().ok_or("missing --notify-bin path")?,
                 ));
             }
+            "--publish-vaelget" => {
+                publish_vaelget = Some(PathBuf::from(
+                    args.next().ok_or("missing --publish-vaelget path")?,
+                ));
+            }
+            "--vaelget-init" => vaelget_init = true,
+            "--vaelget-name" => vaelget_name = args.next().ok_or("missing --vaelget-name value")?,
+            "--vaelget-base-url" => {
+                vaelget_base_url = Some(args.next().ok_or("missing --vaelget-base-url value")?);
+            }
+            "--vaelget-force" => vaelget_force = true,
+            "--publish-forge" => {
+                publish_forge = Some(args.next().ok_or("missing --publish-forge forge")?);
+            }
+            "--owner" => forge_owner = Some(args.next().ok_or("missing --owner value")?),
+            "--repo" => forge_repo = Some(args.next().ok_or("missing --repo value")?),
+            "--tag" => forge_tag = Some(args.next().ok_or("missing --tag value")?),
+            "--token-env" => {
+                forge_token_env = Some(args.next().ok_or("missing --token-env value")?);
+            }
+            "--api-base" => forge_api_base = Some(args.next().ok_or("missing --api-base value")?),
+            "--draft" => forge_draft = true,
+            "--prerelease" => forge_prerelease = true,
+            "--publish-git-repo" => {
+                publish_git_repo = Some(PathBuf::from(
+                    args.next().ok_or("missing --publish-git-repo path")?,
+                ));
+            }
+            "--git-repo-dest" => {
+                git_repo_dest = Some(args.next().ok_or("missing --git-repo-dest value")?);
+            }
+            "--file" => git_files.push(PathBuf::from(args.next().ok_or("missing --file path")?)),
+            "--commit-message" => {
+                git_commit_message = Some(args.next().ok_or("missing --commit-message value")?);
+            }
+            "--push" => git_push = true,
             other => return Err(format!("unknown release option `{other}`").into()),
         }
     }
@@ -71,6 +122,7 @@ pub fn run_release(
     }
 
     let mut changelog_path: Option<String> = None;
+    let mut changelog_body: Option<String> = None;
     if plan.changelog.is_some() || changelog_out.is_some() {
         let cfg = plan.changelog.clone().unwrap_or_default();
         let cwd = std::env::current_dir()?;
@@ -78,6 +130,7 @@ pub fn run_release(
             && let Ok(rendered) = vaelpack_plan::changelog::format_changelog(&commits, &cfg)
         {
             let target_file = changelog_out.unwrap_or_else(|| plan.dist.join("CHANGELOG.md"));
+            changelog_body = Some(rendered.clone());
             if !dry_run {
                 if let Some(parent) = target_file.parent()
                     && !parent.as_os_str().is_empty()
@@ -97,6 +150,106 @@ pub fn run_release(
     {
         vaelpack_plan::publish_dir(&plan, out_dir)?;
         published_dir = Some(out_dir.display().to_string());
+    }
+
+    let mut published = serde_json::Map::new();
+    if !skip_publish {
+        let assets: Vec<PathBuf> = if plan.dist.is_dir() {
+            fs::read_dir(&plan.dist)?
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(registry) = publish_vaelget {
+            let files = if git_files.is_empty() {
+                assets.clone()
+            } else {
+                git_files.clone()
+            };
+            let result = if dry_run {
+                serde_json::json!({
+                    "registry": registry,
+                    "dry_run": true,
+                    "files": files.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect::<Vec<_>>(),
+                    "init": vaelget_init,
+                    "force": vaelget_force,
+                })
+            } else {
+                let records = vaelpack_plan::vpkg::publish_to_registry(
+                    &vaelpack_plan::vpkg::RegistryPublishOptions {
+                        root: registry.clone(),
+                        init: vaelget_init,
+                        name: vaelget_name,
+                        base_url: vaelget_base_url,
+                        force: vaelget_force,
+                    },
+                    &files,
+                )?;
+                serde_json::json!({"registry": registry, "dry_run": false, "records": records})
+            };
+            published.insert("vaelget".into(), result);
+        }
+        if let Some(forge_name) = publish_forge {
+            let forge = vaelpack_github::forge::ForgeKind::parse(&forge_name)?;
+            let request = vaelpack_github::forge::ForgeReleaseRequest {
+                forge,
+                api_base: forge_api_base,
+                owner: forge_owner.ok_or("missing --owner")?,
+                repo: forge_repo.ok_or("missing --repo")?,
+                tag: forge_tag.unwrap_or_else(|| format!("v{}", plan.project.version)),
+                title: None,
+                body: changelog_body.clone(),
+                draft: forge_draft,
+                prerelease: forge_prerelease,
+                token_env: forge_token_env.unwrap_or_else(|| {
+                    match forge_name.as_str() {
+                        "github" => "GITHUB_TOKEN",
+                        "gitlab" => "GITLAB_TOKEN",
+                        "gitea" => "GITEA_TOKEN",
+                        _ => "FORGEJO_TOKEN",
+                    }
+                    .to_owned()
+                }),
+                assets: assets.clone(),
+            };
+            let result = if dry_run {
+                vaelpack_github::forge::plan_release(&request)?
+            } else {
+                vaelpack_github::forge::publish_release(&request)?
+            };
+            published.insert("forge".into(), serde_json::to_value(result)?);
+        }
+        if let Some(repo) = publish_git_repo {
+            if git_files.is_empty() {
+                git_files = assets;
+            }
+            let mut publish_args = vec![
+                "--to".into(),
+                "git-repo".into(),
+                "--repo-dir".into(),
+                repo.display().to_string(),
+            ];
+            if let Some(dest) = git_repo_dest {
+                publish_args.extend(["--dest".into(), dest]);
+            }
+            for file in &git_files {
+                publish_args.extend(["--file".into(), file.display().to_string()]);
+            }
+            if let Some(message) = git_commit_message {
+                publish_args.extend(["--commit-message".into(), message]);
+            }
+            if dry_run {
+                publish_args.push("--dry-run".into());
+            }
+            if git_push {
+                publish_args.push("--push".into());
+            }
+            let result = publish_git_repo_result(&publish_args)?;
+            published.insert("git_repo".into(), result);
+        }
     }
 
     let mut announced = false;
@@ -132,6 +285,7 @@ pub fn run_release(
         "outputs": dist_files,
         "changelog": changelog_path,
         "published_dir": published_dir,
+        "published": published,
         "announced": announced,
     });
     println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -160,11 +314,21 @@ fn validate_safe_rel_subdir(raw: &str) -> Result<PathBuf, Box<dyn std::error::Er
 /// `WinGet` manifest repos, or AUR repositories cleanly with optional `--dry-run`.
 #[allow(clippy::too_many_lines)]
 pub fn run_publish_git_repo(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let output = publish_git_repo_result(args)?;
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn publish_git_repo_result(
+    args: &[String],
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
     let mut repo_dir: Option<PathBuf> = None;
     let mut dest_subdir: Option<String> = None;
     let mut commit_message: Option<String> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dry_run = false;
+    let mut push = false;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -188,6 +352,7 @@ pub fn run_publish_git_repo(args: &[String]) -> Result<(), Box<dyn std::error::E
                 commit_message = Some(iter.next().ok_or("missing --commit-message value")?.clone());
             }
             "--dry-run" => dry_run = true,
+            "--push" => push = true,
             other => return Err(format!("unknown publish --to git-repo option `{other}`").into()),
         }
     }
@@ -226,6 +391,7 @@ pub fn run_publish_git_repo(args: &[String]) -> Result<(), Box<dyn std::error::E
     let message =
         commit_message.unwrap_or_else(|| "chore(release): update package manifests".into());
     let mut committed = false;
+    let mut pushed = false;
 
     if !dry_run {
         fs::create_dir_all(&target_dir)?;
@@ -268,18 +434,32 @@ pub fn run_publish_git_repo(args: &[String]) -> Result<(), Box<dyn std::error::E
             }
             committed = true;
         }
+        if committed && push {
+            let push_result = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["push"])
+                .output()?;
+            if !push_result.status.success() {
+                return Err(format!(
+                    "git push failed: {}",
+                    String::from_utf8_lossy(&push_result.stderr).trim()
+                )
+                .into());
+            }
+            pushed = true;
+        }
     }
 
-    let output = serde_json::json!({
+    Ok(serde_json::json!({
         "repo_dir": repo.display().to_string(),
         "dry_run": dry_run,
         "committed": committed,
+        "pushed": pushed,
         "commit_message": message,
         "files": planned
             .iter()
             .map(|(_, _, rel)| rel.to_string_lossy().into_owned())
             .collect::<Vec<_>>(),
-    });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
+    }))
 }

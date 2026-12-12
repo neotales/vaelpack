@@ -326,3 +326,158 @@ export default defineConfig({{
         "chore(brew): multi-tool 3.0.0"
     );
 }
+
+#[test]
+fn git_repo_publisher_pushes_a_new_commit_to_local_bare_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("repo");
+    let bare = root.join("remote.git");
+    let asset = root.join("manifest.txt");
+    fs::create_dir(&repo).unwrap();
+    fs::write(&asset, "published\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.invalid"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(repo.join("seed"), "seed\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "seed"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "seed"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin"])
+            .arg(&bare)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "HEAD"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = run_vpack(
+        root,
+        &[
+            "publish",
+            "--to",
+            "git-repo",
+            "--repo-dir",
+            repo.to_str().unwrap(),
+            "--file",
+            asset.to_str().unwrap(),
+            "--push",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["committed"], true);
+    assert_eq!(result["pushed"], true);
+    let pushed = Command::new("git")
+        .args(["--git-dir"])
+        .arg(&bare)
+        .args(["show", "HEAD:manifest.txt"])
+        .output()
+        .unwrap();
+    assert!(pushed.status.success());
+    assert_eq!(String::from_utf8_lossy(&pushed.stdout), "published\n");
+}
+
+#[test]
+fn release_dry_run_plans_forge_vaelget_and_git_repo_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("vpack.toml");
+    fs::write(
+        &config,
+        "schema = 1\ndist = 'dist'\n[project]\nname = 'release-test'\nversion = '1.2.3'\n",
+    )
+    .unwrap();
+    let artifact = root.join("release.txt");
+    fs::write(&artifact, "release\n").unwrap();
+    let registry = root.join("not-created-registry");
+    let git_repo = root.join("not-created-git-repo");
+    fs::create_dir(&git_repo).unwrap();
+    let output = run_vpack(
+        root,
+        &[
+            "release",
+            "--config",
+            config.to_str().unwrap(),
+            "--dry-run",
+            "--publish-forge",
+            "github",
+            "--owner",
+            "owner",
+            "--repo",
+            "repo",
+            "--token-env",
+            "UNSET_RELEASE_TOKEN",
+            "--publish-vaelget",
+            registry.to_str().unwrap(),
+            "--publish-git-repo",
+            git_repo.to_str().unwrap(),
+            "--file",
+            artifact.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(summary["published"]["forge"]["dry_run"], true);
+    assert_eq!(summary["published"]["forge"]["forge"], "github");
+    assert_eq!(summary["published"]["vaelget"]["dry_run"], true);
+    assert_eq!(summary["published"]["git_repo"]["dry_run"], true);
+    assert!(!registry.exists());
+    assert!(!git_repo.join("release.txt").exists());
+}
