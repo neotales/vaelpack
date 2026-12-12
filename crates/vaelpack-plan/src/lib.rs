@@ -3453,7 +3453,37 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     for component in tail.iter().rev() {
         resolved.push(component);
     }
+    #[cfg(windows)]
+    {
+        return Ok(case_fold_output_identity(resolved));
+    }
+    #[cfg(not(windows))]
     Ok(resolved)
+}
+
+#[cfg(windows)]
+fn case_fold_output_identity(path: PathBuf) -> PathBuf {
+    use std::path::Component;
+
+    let mut folded = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                let prefix = prefix.as_os_str().to_string_lossy().to_lowercase();
+                folded.push(prefix);
+            }
+            Component::Normal(name) => {
+                let name = match name.to_str() {
+                    Some(name) => name.to_lowercase(),
+                    None => name.to_string_lossy().into_owned(),
+                };
+                folded.push(name);
+            }
+            Component::RootDir => folded.push(component.as_os_str()),
+            Component::CurDir | Component::ParentDir => folded.push(component.as_os_str()),
+        }
+    }
+    folded
 }
 
 // Resolve once before any builder runs, and use that same root for every build
@@ -3534,6 +3564,11 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        return Ok(case_fold_output_identity(resolved));
+    }
+    #[cfg(not(windows))]
     Ok(resolved)
 }
 
@@ -3579,11 +3614,6 @@ fn validate_outputs(plan: &Plan, package_preflight: bool) -> Result<(), Error> {
     brew::validate_packages(plan)?;
     binstall::validate_packages(plan)?;
     remote_installer::validate_packages(plan)?;
-    // Matrix path equivalence and replacement semantics require native validation.
-    #[cfg(not(unix))]
-    if has_matrix(plan) {
-        return Err("matrix build and package are unsupported on this platform until output isolation is verified".into());
-    }
     if package_preflight {
         nuget::validate_writes(plan)?;
     }
@@ -5505,9 +5535,28 @@ mod tests {
     fn output_path_allows_sealed_root_symlink_but_rejects_user_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let temp = tempfile::tempdir_in("/var").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        assert!(temp.path().starts_with("/var/"));
         let descendant = temp.path().join("descendant");
         assert!(super::reject_symlink_output_components(&descendant).is_ok());
+        assert!(
+            super::reject_symlink_output_components(Path::new(
+                "/tmp/vaelpack-nonexistent-test-descendant"
+            ))
+            .is_ok()
+        );
+        assert!(
+            super::reject_symlink_output_components(Path::new(
+                "/etc/vaelpack-nonexistent-test-descendant"
+            ))
+            .is_ok()
+        );
+        assert!(
+            super::reject_symlink_output_components(Path::new(
+                "/var/vaelpack-nonexistent-test-descendant"
+            ))
+            .is_ok()
+        );
 
         let target = temp.path().join("target");
         std::fs::create_dir(&target).unwrap();
@@ -5697,7 +5746,7 @@ mod tests {
             Some(&workspace.join("target")),
         )
         .unwrap_err();
-        assert!(format!("{error:?}").contains(&source.display().to_string()));
+        assert!(format!("{error:?}").contains(&format!("{source:?}")));
         assert!(matches!(error, Error::MissingOutput { path, .. } if path == source));
     }
     #[test]
@@ -5747,7 +5796,7 @@ mod tests {
         let error =
             collect_builder_output(&builder, &artifact, &output, Path::new("."), None).unwrap_err();
         let expected = publish.join(executable("app"));
-        assert!(format!("{error:?}").contains(&expected.display().to_string()));
+        assert!(format!("{error:?}").contains(&format!("{expected:?}")));
         assert!(matches!(error, Error::MissingOutput { path, .. } if path == expected));
     }
 }

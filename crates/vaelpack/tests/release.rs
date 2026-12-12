@@ -4996,7 +4996,7 @@ fn tar_formats_matrix_outputs_and_preflight() {
 
 #[cfg(not(unix))]
 #[test]
-fn tar_formats_matrix_is_refused_before_output_on_non_unix() {
+fn tar_formats_matrix_package_prebuilt_on_non_unix() {
     for format in ["tar", "tar.xz", "tar.zst"] {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("app-linux-x86_64"), b"prebuilt").unwrap();
@@ -5004,12 +5004,12 @@ fn tar_formats_matrix_is_refused_before_output_on_non_unix() {
             "[[target]]\nos='linux'\narch='x86_64'\n[[artifact]]\nid='app'\npath='app-{{os}}-{{arch}}'\nmatrix=true\n[[package]]\nformat='{format}'\nartifacts=['app']\n"
         );
         fs::write(dir.path().join("vpack.toml"), config(&extra)).unwrap();
-        let result = run(dir.path(), &["package"]);
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(
-            "matrix build and package are unsupported on this platform until output isolation is verified"
-        ));
-        assert!(!dir.path().join("dist").exists());
+        success(dir.path(), &["package"]);
+        assert!(
+            dir.path()
+                .join(format!("dist/hello-0.1.0.{format}"))
+                .exists()
+        );
         assert_eq!(
             fs::read(dir.path().join("app-linux-x86_64")).unwrap(),
             b"prebuilt"
@@ -5589,7 +5589,7 @@ fn release_rejects_deb_destination_aliasing_later_artifact() {
         let result = run(dir.path(), &["package"]);
         assert!(!result.status.success(), "{variant}");
         assert!(
-            String::from_utf8_lossy(&result.stderr).contains(if variant == "hard" {
+            String::from_utf8_lossy(&result.stderr).contains(if variant == "hard" && cfg!(unix) {
                 "existing output has multiple hard links"
             } else {
                 "output destination aliases artifact"
@@ -6007,7 +6007,7 @@ fn installer_rejects_symlinked_output_even_with_symlinked_input() {
 
 #[cfg(windows)]
 #[test]
-fn windows_nonmatrix_build_and_repeat_package_but_matrix_refuses() {
+fn windows_build_package_and_matrix_isolation() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("source"), b"fixture").unwrap();
     fs::write(dir.path().join("vpack.toml"), config("[[artifact]]\nid='a'\npath='built'\n[artifact.build]\ntool='command'\nargv='cmd /C copy source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']")).unwrap();
@@ -6015,13 +6015,27 @@ fn windows_nonmatrix_build_and_repeat_package_but_matrix_refuses() {
     success(dir.path(), &["package"]);
     success(dir.path(), &["package"]);
     assert_eq!(fs::read(dir.path().join("built")).unwrap(), b"fixture");
-    fs::write(dir.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[artifact.build]\ntool='go'\npackage='.'")).unwrap();
+    fs::write(dir.path().join("app-windows-x86_64"), b"matrix fixture").unwrap();
+    fs::write(
+        dir.path().join("vpack.toml"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[package]]\nformat='zip'\nartifacts=['a']"),
+    )
+    .unwrap();
+    success(dir.path(), &["package"]);
+    assert!(
+        dir.path()
+            .join("dist/hello-0.1.0-windows-x86_64.zip")
+            .exists()
+    );
+
+    fs::write(dir.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
     let result = run(dir.path(), &["build"]);
     assert!(!result.status.success());
     assert!(
         String::from_utf8_lossy(&result.stderr)
-            .contains("matrix build and package are unsupported")
+            .contains("duplicate artifact or package output path")
     );
+    assert!(!dir.path().join("dist").exists());
 }
 
 #[test]
