@@ -6073,7 +6073,7 @@ fn windows_build_package_and_matrix_isolation() {
     fs::write(rejection.path().join("app-windows-aarch64"), b"app-aarch64").unwrap();
     fs::write(
         rejection.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[artifact]]\nid='collision'\npath='dist/HELLO-0.1.0-windows-aarch64.zip'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']\n"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[artifact]]\nid='collision'\npath='dist/HELLO-0.1.0-windows-aarch64.zip'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[artifact]]\nid='build'\npath='marker.txt'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']\n"),
     )
     .unwrap();
     let result = run(rejection.path(), &["package"]);

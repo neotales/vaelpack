@@ -2944,7 +2944,7 @@ fn run_uv_builder(
         .map_err(|e| io("cannot inspect uv project", Path::new("project"), e))?;
     let entry = fs::canonicalize(entry)
         .map_err(|e| io("cannot inspect uv entry", Path::new("entry"), e))?;
-    if !entry.starts_with(&project) || !entry.is_file() {
+    if !canonical_identity(&entry).starts_with(canonical_identity(&project)) || !entry.is_file() {
         return Err("uv entry must be a file inside the project".into());
     }
     let dist = scratch.join("uv-dist");
@@ -3461,7 +3461,7 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     Ok(resolved)
 }
 
-pub(crate) fn canonical_identity(path: PathBuf) -> PathBuf {
+pub(crate) fn canonical_identity(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         use std::path::Component;
@@ -3483,13 +3483,24 @@ pub(crate) fn canonical_identity(path: PathBuf) -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        path
+        path.to_path_buf()
     }
 }
 
 #[cfg(windows)]
-fn fold_windows_component(name: &std::ffi::OsStr) -> String {
-    name.to_string_lossy().to_uppercase()
+fn fold_windows_component(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let folded: Vec<u16> = name
+        .encode_wide()
+        .map(|unit| {
+            if (u16::from(b'a')..=u16::from(b'z')).contains(&unit) {
+                unit - 32
+            } else {
+                unit
+            }
+        })
+        .collect();
+    std::ffi::OsString::from_wide(&folded)
 }
 
 #[cfg(windows)]
@@ -3505,16 +3516,15 @@ fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Resul
                 folded.push(fold_windows_component(prefix.as_os_str()));
             }
             Component::Normal(name) => {
-                let name = if index >= unresolved_start {
+                if index >= unresolved_start {
                     let name = name
                         .to_str()
                         .filter(|name| name.is_ascii())
                         .ok_or("non-ASCII characters in Windows output paths are unsupported")?;
-                    name.to_ascii_uppercase()
+                    folded.push(name.to_ascii_uppercase());
                 } else {
-                    fold_windows_component(name)
-                };
-                folded.push(name);
+                    folded.push(fold_windows_component(name));
+                }
             }
             Component::RootDir | Component::CurDir | Component::ParentDir => {
                 folded.push(component.as_os_str());
@@ -3537,7 +3547,7 @@ fn validated_build_temp_root(plan: &Plan) -> Result<Option<PathBuf>, Error> {
                 .uv
                 .as_ref()
                 .ok_or("uv builder requires uv settings")?;
-            projects.push(canonical_identity(fs::canonicalize(&uv.project).map_err(
+            projects.push(canonical_identity(&fs::canonicalize(&uv.project).map_err(
                 |e| io("cannot inspect uv project", Path::new("project"), e),
             )?));
         }
@@ -3554,7 +3564,7 @@ fn validated_build_temp_root(plan: &Plan) -> Result<Option<PathBuf>, Error> {
     })?;
     if projects
         .iter()
-        .any(|project| canonical_identity(root.clone()).starts_with(project))
+        .any(|project| canonical_identity(&root).starts_with(project))
     {
         return Err("temporary directory is inside an active uv project".into());
     }
@@ -3743,7 +3753,7 @@ fn validate_builder_write_destinations(plan: &Plan, package_preflight: bool) -> 
                     .as_ref()
                     .ok_or("uv builder requires uv settings")?;
                 uv_projects
-                    .push(canonical_identity(fs::canonicalize(&uv.project).map_err(
+                    .push(canonical_identity(&fs::canonicalize(&uv.project).map_err(
                         |e| io("cannot inspect uv project", Path::new("project"), e),
                     )?));
                 entries.push((
@@ -3796,7 +3806,7 @@ fn validate_builder_write_destinations(plan: &Plan, package_preflight: bool) -> 
     }
     for dest in &writes {
         if !uv_projects.is_empty() {
-            let resolved = output_identity(dest, false)?;
+            let resolved = canonical_identity(&output_identity(dest, false)?);
             if uv_projects
                 .iter()
                 .any(|project| resolved.starts_with(project))
@@ -4026,7 +4036,7 @@ fn validate_debian_packages(plan: &Plan) -> Result<(), Error> {
 fn input_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => fs::canonicalize(path)
-            .map(canonical_identity)
+            .map(|path| canonical_identity(&path))
             .map_err(|e| io("cannot inspect artifact", path, e)),
         Ok(_) => Err("artifact is not a file".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => output_identity(path, matrix),
