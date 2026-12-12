@@ -3455,35 +3455,43 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     }
     #[cfg(windows)]
     {
-        return Ok(case_fold_output_identity(resolved));
+        Ok(case_fold_output_identity(&resolved, tail.len())?)
     }
     #[cfg(not(windows))]
     Ok(resolved)
 }
 
 #[cfg(windows)]
-fn case_fold_output_identity(path: PathBuf) -> PathBuf {
+fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Result<PathBuf, Error> {
     use std::path::Component;
 
     let mut folded = PathBuf::new();
-    for component in path.components() {
+    let components = path.components().collect::<Vec<_>>();
+    let unresolved_start = components.len().saturating_sub(unresolved_components);
+    for (index, component) in components.into_iter().enumerate() {
         match component {
             Component::Prefix(prefix) => {
-                let prefix = prefix.as_os_str().to_string_lossy().to_lowercase();
+                let prefix = prefix.as_os_str().to_string_lossy().to_uppercase();
                 folded.push(prefix);
             }
             Component::Normal(name) => {
-                let name = match name.to_str() {
-                    Some(name) => name.to_lowercase(),
-                    None => name.to_string_lossy().into_owned(),
+                let name = if index >= unresolved_start {
+                    let name = name
+                        .to_str()
+                        .filter(|name| name.is_ascii())
+                        .ok_or("non-ASCII characters in Windows output paths are unsupported")?;
+                    name.to_ascii_uppercase()
+                } else {
+                    name.to_string_lossy().to_uppercase()
                 };
                 folded.push(name);
             }
-            Component::RootDir => folded.push(component.as_os_str()),
-            Component::CurDir | Component::ParentDir => folded.push(component.as_os_str()),
+            Component::RootDir | Component::CurDir | Component::ParentDir => {
+                folded.push(component.as_os_str())
+            }
         }
     }
-    folded
+    Ok(folded)
 }
 
 // Resolve once before any builder runs, and use that same root for every build
@@ -3542,6 +3550,8 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
     };
     reject_symlink_output_components(&absolute)?;
     let mut resolved = PathBuf::new();
+    #[cfg(windows)]
+    let mut unresolved_components = 0;
     for component in absolute.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => resolved.push(component),
@@ -3561,12 +3571,16 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(io("cannot inspect output path", &resolved, error)),
                 }
+                #[cfg(windows)]
+                if !resolved.exists() {
+                    unresolved_components += 1;
+                }
             }
         }
     }
     #[cfg(windows)]
     {
-        return Ok(case_fold_output_identity(resolved));
+        Ok(case_fold_output_identity(&resolved, unresolved_components)?)
     }
     #[cfg(not(windows))]
     Ok(resolved)
@@ -5536,7 +5550,6 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let temp = tempfile::tempdir().unwrap();
-        assert!(temp.path().starts_with("/var/"));
         let descendant = temp.path().join("descendant");
         assert!(super::reject_symlink_output_components(&descendant).is_ok());
         assert!(

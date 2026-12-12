@@ -6015,27 +6015,43 @@ fn windows_build_package_and_matrix_isolation() {
     success(dir.path(), &["package"]);
     success(dir.path(), &["package"]);
     assert_eq!(fs::read(dir.path().join("built")).unwrap(), b"fixture");
-    fs::write(dir.path().join("app-windows-x86_64"), b"matrix fixture").unwrap();
     fs::write(
         dir.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[package]]\nformat='zip'\nartifacts=['a']"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']"),
     )
     .unwrap();
+    success(dir.path(), &["build"]);
     success(dir.path(), &["package"]);
-    assert!(
-        dir.path()
-            .join("dist/hello-0.1.0-windows-x86_64.zip")
-            .exists()
-    );
+    for arch in ["x86_64", "aarch64"] {
+        assert_eq!(
+            fs::read(dir.path().join(format!("built-windows-{arch}"))).unwrap(),
+            b"fixture"
+        );
+        assert!(
+            dir.path()
+                .join(format!("dist/hello-0.1.0-windows-{arch}.zip"))
+                .exists()
+        );
+    }
 
-    fs::write(dir.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
-    let result = run(dir.path(), &["build"]);
+    let rejection = tempfile::tempdir().unwrap();
+    fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
+    let result = run(rejection.path(), &["build"]);
     assert!(!result.status.success());
     assert!(
         String::from_utf8_lossy(&result.stderr)
             .contains("duplicate artifact or package output path")
     );
-    assert!(!dir.path().join("dist").exists());
+    assert!(!rejection.path().join("dist").exists());
+
+    fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/app-ı.zip'\n")).unwrap();
+    let result = run(rejection.path(), &["build"]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("non-ASCII characters in Windows output paths are unsupported")
+    );
+    assert!(!rejection.path().join("dist").exists());
 }
 
 #[test]
