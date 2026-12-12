@@ -1,0 +1,68 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: [self-hosted, linux, amd64]
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Verify tag matches package version
+        shell: bash
+        run: test "${GITHUB_REF_NAME#v}" = "$(cargo +1.100.0 pkgid -p vaelpack | sed 's/.*@//')"
+      - name: Test workspace, including QuickJS config hooks
+        run: cargo +1.100.0 test --workspace --locked
+      - name: Test no-default-features release integration
+        run: cargo +1.100.0 test -p vaelpack --no-default-features --test release --locked
+      - run: cargo +1.100.0 build --release --locked --bin vpack --bin vpack-notify
+      - name: Stage release assets and experimental inventory SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp target/release/vpack target/release/vpack-notify release/
+          (cd release && sha256sum vpack vpack-notify > SHA256SUMS)
+          target/release/vpack experimental-sbom \
+            --name "Vaelpack ${GITHUB_REF_NAME}" \
+            --namespace "urn:uuid:$(cat /proc/sys/kernel/random/uuid)" \
+            --author "${GITHUB_ACTOR}" \
+            --created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --out SBOM-EXPERIMENTAL.spdx.json \
+            --cargo-lock Cargo.lock
+          mv SBOM-EXPERIMENTAL.spdx.json release/
+          echo 'Experimental Cargo.lock package inventory only; not a complete dependency graph, provenance statement, license audit, or supply-chain completeness claim.' > release/SBOM-LIMITATIONS.txt
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        with:
+          name: vaelpack-${{ github.ref_name }}-linux-amd64
+          path: release/*
+          if-no-files-found: error
+  publish-release:
+    needs: build
+    runs-on: [self-hosted, linux, amd64]
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          name: vaelpack-${{ github.ref_name }}-linux-amd64
+          path: release
+      - name: Create GitHub release with assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes

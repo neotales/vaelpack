@@ -59,7 +59,7 @@ export default defineConfig((ctx) => ({
     license: "MIT",
   },
   dist: "dist",
-  // Normalized default arches: amd64, arm64, x86, arm, riscv64.
+  // Normalized default architectures: amd64, arm64, x86, arm, riscv64.
   // Override with `archPreset` ("vael" | "go" | "rust" | "dotnet" | "node" | "debian" | "rpm" | "pacman" | "winget" | "scoop")
   // and/or `archOverrides: { amd64: "x64" }`.
   targets: [
@@ -191,3 +191,23 @@ cargo test --workspace --offline
 ```
 
 Optional desktop GUI (`eframe`) is opt-in behind `--features gui` in `crates/vaelpack`.
+
+
+## CI, security, and releases
+
+GitHub Actions validates pushed branches and pull requests on the self-hosted Linux AMD64 runner
+with Rust 1.100.0. CI runs formatting, Clippy, workspace tests, and the `vaelpack` release
+integration test without default features. Security checks run daily at 03:38 UTC and use
+cargo-deny to inspect advisories, licenses, duplicate dependencies, and dependency sources.
+Dependabot checks Cargo and GitHub Actions weekly.
+
+Version tags (`v*`) trigger builds of both CLI binaries. The workflow attaches the Linux AMD64
+binaries, SHA-256 checksums, and an SBOM limitation notice. The experimental SBOM command emits
+only a selected-file inventory; it is not a complete dependency SBOM, provenance statement, or
+supply-chain completeness claim, so the workflow does not mislabel it as one. crates.io publishing
+is not enabled, and no registry credentials are stored in workflows.
+
+The release orchestrator supports `--skip-build`, `--skip-publish`, `--skip-announce`,
+`--publish-dir`, `--publish-vaelget`, `--publish-forge`, `--publish-git-repo`, `--file`, `--push`,
+and `--dry-run`, in addition to `--snapshot`, `--nightly`, and `--target`. The CLI binaries remain
+in `crates/`; moving them into `apps/` is planned for a CLI refactor.

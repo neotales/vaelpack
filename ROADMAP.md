@@ -11,7 +11,7 @@ configuration alongside TOML and YAML.
 - [x] Existing archives (`tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip`), installers (`install.sh`, `install.ps1`, `remote-sh`), packages (`deb`, `rpm`, `pacman`, `winget`, `scoop`, `brew`, `npm`, `nuget`, `cargo-binstall`), checksums, GPG signing, GitHub dry-run, SPDX SBOM, TUI, and optional GUI feature
 
 ### M2 — VaelJS (`vaeljs-lite-core`) First-Class `vpack.ts` / `vpack.js`
-- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.9`)
+- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.15`)
 - [x] First-class `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs` evaluation with `defineConfig`, async config factories `(ctx) => config`, relative TS/JS imports, and `vael:*` builtins
 - [x] Lifecycle hooks (`amendPlan`, `beforeBuild`, `afterBuild`, `beforePackage`, `afterPackage`)
 - [x] Idiomatic camelCase + plural TS/JS schema normalization alongside TOML/YAML schema 1
@@ -80,3 +80,8 @@ configuration alongside TOML and YAML.
 - Multi-file WinGet 1.10 PR automation & Homebrew Tap / Scoop Bucket / AUR git push publishers
 - Native `Vaelhoard` registry publishing & `Vaelspire` OIDC workload identity tokens
 - Apple code-signing & notarization (`macos-pkg`) and Windows Authenticode signing
+
+### Repository automation and layout
+- [x] Add root repository guidance, per-crate READMEs, dependency policy, and pinned CI/security/release workflow scaffolding.
+- [ ] When refactoring the CLI binaries, move `vpack` and `vpack-notify` from `crates/` into `apps/` and update workspace documentation and release artifacts.
+- [ ] Enable trusted crates.io publishing only after release credentials and provenance policy are established; tag builds currently validate and build without publishing.
