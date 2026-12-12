@@ -38,7 +38,7 @@ sha2 = "0.11"
 neotales-args = "=0.0.0-alpha.1"
 neotales-dotenv = "=0.0.0-alpha.1"
 neotales-env = "=0.0.0-alpha.1"
-neotales-exec = "=0.0.0-alpha.3"
+neotales-exec = "=0.0.0-alpha.6"
 neotales-gotmpl = "=0.0.0-alpha.2"
 neotales-sprig = "=0.0.0-alpha.2"
 vaelpack-checksum = { path = "../vaelpack-checksum" }
