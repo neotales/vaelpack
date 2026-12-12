@@ -1945,9 +1945,15 @@ mod tests {
         let project = temp.path().join("NugetProj");
         fs::create_dir_all(project.join("obj")).unwrap();
         let project_file = project.join("App.csproj");
-        fs::write(&project_file, "<Project />").unwrap();
+        fs::write(
+            &project_file,
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><PackAsTool>true</PackAsTool><PackageId>App</PackageId><ToolCommandName>app</ToolCommandName><Version>1.0.0</Version></PropertyGroup></Project>",
+        )
+        .unwrap();
         let packages = temp.path().join("PkgCache");
         fs::create_dir(&packages).unwrap();
+        let executable = temp.path().join("dotnet.exe");
+        fs::write(&executable, b"").unwrap();
         fs::write(
             project.join("obj/project.assets.json"),
             serde_json::json!({
@@ -1960,7 +1966,7 @@ mod tests {
         .unwrap();
         let metadata = NugetMetadata {
             project: project_file.clone(),
-            executable: temp.path().join("dotnet.exe"),
+            executable,
             package_id: "App".into(),
             packages: Some(packages),
         };
@@ -1969,9 +1975,24 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        let packages_inside_project = temp.path().join("nugetproj/pkg");
+        fs::create_dir(&packages_inside_project).unwrap();
+        let inside_metadata = NugetMetadata {
+            packages: Some(packages_inside_project),
+            ..metadata.clone()
+        };
+        let error = super::validate_assets(&fs::canonicalize(&project).unwrap(), &inside_metadata)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("nuget packages must be outside the project directory"),
+            "{error}"
+        );
         let plan: Plan = serde_json::from_value(serde_json::json!({
             "schema": 1,
             "project": {"name": "test", "version": "1.0.0"},
+            "dist": temp.path().join("dist"),
             "artifact": [{
                 "id": "app",
                 "path": temp.path().join("nugetproj/out.bin"),
@@ -1979,7 +2000,7 @@ mod tests {
             }],
             "package": [{
                 "format": "nuget",
-                "artifacts": ["app"],
+                "artifacts": [],
                 "nuget": metadata
             }]
         }))

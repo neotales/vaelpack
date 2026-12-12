@@ -5625,26 +5625,65 @@ mod tests {
         std::fs::write(&entry, b"").unwrap();
         std::fs::write(&executable, b"").unwrap();
         std::fs::write(&python, b"").unwrap();
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let differently_cased_temp = std::ffi::OsString::from_wide(
+            &std::env::temp_dir()
+                .as_os_str()
+                .encode_wide()
+                .map(|unit| {
+                    if unit <= u16::from(u8::MAX) {
+                        let byte = unit as u8;
+                        if byte.is_ascii_lowercase() {
+                            u16::from(byte.to_ascii_uppercase())
+                        } else if byte.is_ascii_uppercase() {
+                            u16::from(byte.to_ascii_lowercase())
+                        } else {
+                            unit
+                        }
+                    } else {
+                        unit
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
         let plan: super::Plan = serde_json::from_value(serde_json::json!({
             "schema": 1,
             "project": {"name": "test", "version": "1.0.0"},
+            "dist": temp.path().join("dist"),
             "artifact": [{
                 "id": "app",
                 "path": temp.path().join("uvproj/out.bin"),
                 "build": {
                     "tool": "uv",
                     "entry": entry,
-                    "uv": {"project": project, "executable": executable, "python": python}
+                    "uv": {"project": differently_cased_temp, "executable": executable, "python": python}
                 }
             }]
         }))
         .unwrap();
-        let error = super::validate_builder_write_destinations(&plan, false).unwrap_err();
+        let error = super::validated_build_temp_root(&plan).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("planned output is inside an active uv project"),
+                .contains("temporary directory is inside an active uv project"),
             "{error}"
+        );
+        let project_id = super::canonical_identity(&std::fs::canonicalize(&project).unwrap());
+        assert!(
+            super::output_identity(&temp.path().join("uvproj/out.bin"), false)
+                .unwrap()
+                .starts_with(&project_id)
+        );
+        assert!(
+            super::canonical_identity(
+                &std::fs::canonicalize(temp.path().join("uvproj/main.py")).unwrap()
+            )
+            .starts_with(&project_id)
+        );
+        assert!(
+            !super::output_identity(&temp.path().join("other/out.bin"), false)
+                .unwrap()
+                .starts_with(&project_id)
         );
     }
 
