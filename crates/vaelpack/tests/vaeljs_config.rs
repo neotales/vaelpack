@@ -76,7 +76,7 @@ fn vpack_js_factory_and_lifecycle_hooks_run() {
     fs::write(
         dir.path().join("vpack.js"),
         r#"
-import { writeTextFile } from "vael:fs";
+import { writeTextFileSync } from "vael:fs";
 
 export default (ctx) => ({
     project: {
@@ -87,10 +87,10 @@ export default (ctx) => ({
     packages: [{ format: "zip", artifacts: ["app"] }],
     hooks: {
         beforeBuild() {
-            writeTextFile("before-build.marker", "ran");
+            writeTextFileSync("before-build.marker", "ran");
         },
         afterPackage() {
-            writeTextFile("after-package.marker", "ran");
+            writeTextFileSync("after-package.marker", "ran");
         },
     },
 });

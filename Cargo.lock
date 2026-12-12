@@ -2293,15 +2293,15 @@ dependencies = [
 
 [[package]]
 name = "neotales-gotmpl"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a08406b6043f4ecea269cd4ef3e7e59a303cf7b0bb9a9d0d08ef9a5ae5187ee"
+checksum = "bb72c81f424a63234401f7b466c2f5c7bd0bbd515e0cc1c9f94fdc85d909df18"
 
 [[package]]
 name = "neotales-sprig"
-version = "0.0.0-alpha.1"
+version = "0.0.0-alpha.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c43d8b07359cab22318439af9da297a1a17b9b86dda33e4b23c4f91f840709cd"
+checksum = "b1578f1544288d9c44149c7080336d44a327cc687d8adb5be4eb6340a7949a2d"
 
 [[package]]
 name = "new_debug_unreachable"
@@ -5001,9 +5001,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-builtins"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9827469989631dd235404d3fba6923005cd9c9ada7e2185284ada68e7a506078"
+checksum = "f9c183bac3b21c0478d4c27d0ce586214729daa4bb17bdfa46561cc3a6f85c21"
 dependencies = [
  "getrandom 0.4.4",
  "unicode-general-category",
@@ -5012,9 +5012,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-lite-core"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20201134c94897f43ced582b8a8a274c32c7541f859f150b19a09a19ccf5056f"
+checksum = "9c9dbf0d36550c535436bed646c74eb5ba32f26a16b8a9bc38d879447dc42cb8"
 dependencies = [
  "rquickjs",
  "serde_json",
@@ -5027,9 +5027,9 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-module-policy"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9298114c1717037149a2ce979b5fa31f978e441350e6378da1cbcbc55e213c4"
+checksum = "288229c1cc57a7c6e147a99d041c1311779878a145be82f19b779f7f9073c4ae"
 dependencies = [
  "deno_ast",
  "url",
@@ -5037,16 +5037,18 @@ dependencies = [
 
 [[package]]
 name = "vaeljs-std"
-version = "0.0.0-alpha.11"
+version = "0.0.0-alpha.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4646c87d896ab0cd0fddd2e385859dcb0b8d127c76f78b060f923b93d807eb6"
+checksum = "1abd64c210e2076335e7314c1fa8565609d83fc0b837fe97a876d3cac379a265"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
  "neotales-gotmpl",
  "neotales-sprig",
+ "rustix 1.1.6",
  "serde_json",
  "thiserror 2.0.21",
+ "vaeljs-builtins",
  "windows-sys 0.61.2",
 ]
 

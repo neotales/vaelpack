@@ -158,12 +158,14 @@ function __attachHelpers(target, baseCtx) {
     const resolvePath = (...parts) => __vpath.resolve(baseCtx.projectDir || baseCtx.cwd || ".", ...parts);
     return Object.assign(target, {
         resolve: resolvePath,
-        exists: (p) => __vfs.exists(resolvePath(p)),
-        readText: (p) => __vfs.readTextFile(resolvePath(p)),
-        readBytes: (p) => __vfs.readFile(resolvePath(p)),
-        readJson: (p) => JSON.parse(__vfs.readTextFile(resolvePath(p))),
-        writeText: (p, text) => __vfs.writeTextFile(resolvePath(p), String(text)),
-        writeBytes: (p, bytes) => __vfs.writeFile(resolvePath(p), bytes),
+        exists: (p) => {
+            try { __vfs.statSync(resolvePath(p)); return true; } catch { return false; }
+        },
+        readText: (p) => __vfs.readTextFileSync(resolvePath(p)),
+        readBytes: (p) => __vfs.readFileSync(resolvePath(p)),
+        readJson: (p) => JSON.parse(__vfs.readTextFileSync(resolvePath(p))),
+        writeText: (p, text) => __vfs.writeTextFileSync(resolvePath(p), String(text)),
+        writeBytes: (p, bytes) => __vfs.writeFileSync(resolvePath(p), bytes),
         exec: (program, args = [], opts = {}) => __vexec.execSync(program, args, opts),
         which: (program) => __vexec.whichSync(program),
         envGet: (key, fallback = "") => {
