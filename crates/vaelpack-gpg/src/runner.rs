@@ -10,7 +10,9 @@
 
 use std::{ffi::OsString, fs::File, path::Path, process::ExitStatus, time::Duration};
 
-use crate::{Capture, MAX_STATUS_BYTES, SafeIo};
+#[cfg(target_os = "linux")]
+use crate::MAX_STATUS_BYTES;
+use crate::{Capture, SafeIo};
 
 /// Maximum retained signature bytes.
 pub const MAX_SIGNATURE_BYTES: usize = 65_536;

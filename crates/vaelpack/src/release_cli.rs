@@ -113,54 +113,76 @@ pub fn run_release(
         .or_else(super::discover_config)
         .ok_or("no config found")?;
     let plan = vaelpack_plan::load_with_options(&config_path, &load_opts)?;
+    let extra_outputs = changelog_out.iter().cloned().collect::<Vec<_>>();
+    vaelpack_plan::validate_release_output_paths_with_extra(&plan, &extra_outputs)?;
+    if let Some(out_dir) = &publish_dir {
+        let mut planned_assets = vaelpack_plan::planned_release_assets(&plan)?;
+        planned_assets.extend(extra_outputs);
+        vaelpack_plan::validate_publish_files(&planned_assets, out_dir)?;
+    }
 
+    let mut produced_assets = Vec::new();
     if !dry_run {
-        if !skip_build {
-            vaelpack_plan::build(&plan)?;
-        }
-        vaelpack_plan::package(&plan)?;
+        produced_assets = if skip_build {
+            vaelpack_plan::package_prebuilt_with_outputs(&plan)?
+        } else {
+            vaelpack_plan::package_with_outputs(&plan)?
+        };
     }
 
     let mut changelog_path: Option<String> = None;
     let mut changelog_body: Option<String> = None;
-    if plan.changelog.is_some() || changelog_out.is_some() {
+    if plan.changelog.as_ref().is_some_and(|cfg| !cfg.disable) || changelog_out.is_some() {
         let cfg = plan.changelog.clone().unwrap_or_default();
         let cwd = std::env::current_dir()?;
         if let Ok(commits) = vaelpack_plan::changelog::read_git_commits(&cwd, None, None)
             && let Ok(rendered) = vaelpack_plan::changelog::format_changelog(&commits, &cfg)
         {
-            let target_file = changelog_out.unwrap_or_else(|| plan.dist.join("CHANGELOG.md"));
-            changelog_body = Some(rendered.clone());
-            if !dry_run {
+            let target_file = changelog_out
+                .clone()
+                .unwrap_or_else(|| plan.dist.join("CHANGELOG.md"));
+            let already_packaged = produced_assets.contains(&target_file);
+            changelog_body = Some(if already_packaged {
+                fs::read_to_string(&target_file).map_err(|_| "cannot read changelog output")?
+            } else {
+                rendered.clone()
+            });
+            if !dry_run && !already_packaged {
                 if let Some(parent) = target_file.parent()
                     && !parent.as_os_str().is_empty()
                 {
-                    fs::create_dir_all(parent)?;
+                    fs::create_dir_all(parent)
+                        .map_err(|_| "cannot create changelog output directory")?;
                 }
-                fs::write(&target_file, rendered)?;
+                fs::write(&target_file, rendered).map_err(|_| "cannot write changelog output")?;
             }
             changelog_path = Some(target_file.display().to_string());
         }
     }
 
     let mut published_dir: Option<String> = None;
-    if !skip_publish
-        && !dry_run
-        && let Some(out_dir) = &publish_dir
-    {
-        vaelpack_plan::publish_dir(&plan, out_dir)?;
-        published_dir = Some(out_dir.display().to_string());
-    }
-
     let mut published = serde_json::Map::new();
     if !skip_publish {
-        let assets: Vec<PathBuf> = vaelpack_plan::release_output_paths(&plan)?
-            .into_iter()
-            .filter(|path| match fs::symlink_metadata(path) {
-                Ok(meta) => meta.file_type().is_file(),
-                Err(error) => dry_run && error.kind() == std::io::ErrorKind::NotFound,
-            })
-            .collect();
+        let mut assets: Vec<PathBuf> = if dry_run {
+            vaelpack_plan::planned_release_assets(&plan)?
+        } else {
+            for path in &produced_assets {
+                let metadata = fs::symlink_metadata(path)?;
+                if !metadata.file_type().is_file() {
+                    return Err("release output is not a regular file".into());
+                }
+            }
+            produced_assets.clone()
+        };
+        if let Some(path) = changelog_path.as_ref().map(PathBuf::from)
+            && !assets.contains(&path)
+        {
+            assets.push(path);
+        }
+        if !dry_run && let Some(out_dir) = &publish_dir {
+            vaelpack_plan::publish_files(&assets, out_dir)?;
+            published_dir = Some(out_dir.display().to_string());
+        }
         if let Some(registry) = publish_vaelget {
             let files = if git_files.is_empty() {
                 assets.clone()
@@ -264,16 +286,20 @@ pub fn run_release(
         announced = true;
     }
 
-    let mut dist_files = Vec::new();
-    if plan.dist.is_dir() {
-        for entry in fs::read_dir(&plan.dist)? {
-            let path = entry?.path();
-            if path.is_file() {
-                dist_files.push(path.display().to_string());
-            }
-        }
-        dist_files.sort();
+    let mut dist_files: Vec<String> = if dry_run {
+        vaelpack_plan::planned_release_assets(&plan)?
+    } else {
+        produced_assets
     }
+    .into_iter()
+    .map(|path| path.display().to_string())
+    .collect();
+    if let Some(path) = &changelog_path
+        && !dist_files.contains(path)
+    {
+        dist_files.push(path.clone());
+    }
+    dist_files.sort();
 
     let summary = serde_json::json!({
         "project": plan.project.name,

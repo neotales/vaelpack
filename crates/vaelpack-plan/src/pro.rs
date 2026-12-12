@@ -376,7 +376,7 @@ pub fn run_sign_hooks(
     if cmd.is_empty() {
         return Err("sign mode `command` requires `cmd`".into());
     }
-    let ext = sign.signature_ext.as_deref().unwrap_or(default_ext);
+    let ext = checked_signature_extension(sign.signature_ext.as_deref().unwrap_or(default_ext))?;
     let env: BTreeMap<String, String> = BTreeMap::new();
     let options = crate::exec::ExecutionOptions {
         working_directory: Path::new("."),
@@ -386,6 +386,7 @@ pub fn run_sign_hooks(
     let mut signatures = Vec::new();
     for artifact in targets {
         let sig_path = PathBuf::from(format!("{}{ext}", artifact.display()));
+        let (stage, staged) = crate::staged_output(&sig_path)?;
         let arg_templates: Vec<String> = if sign.args.is_empty() {
             default_args.iter().map(|s| (*s).to_owned()).collect()
         } else {
@@ -395,7 +396,7 @@ pub fn run_sign_hooks(
         for arg in arg_templates {
             resolved_args.push(
                 arg.replace("{artifact}", &artifact.to_string_lossy())
-                    .replace("{signature}", &sig_path.to_string_lossy()),
+                    .replace("{signature}", &staged.to_string_lossy()),
             );
         }
         let status =
@@ -403,9 +404,16 @@ pub fn run_sign_hooks(
         if !status.success() {
             return Err(format!("signer `{cmd}` failed with {status}").into());
         }
-        if sig_path.is_file() {
-            signatures.push(sig_path);
-        }
+        crate::install_staged_output(&staged, &sig_path)?;
+        drop(stage);
+        signatures.push(sig_path);
     }
     Ok(signatures)
+}
+
+pub(crate) fn checked_signature_extension(ext: &str) -> Result<&str, Error> {
+    if ext.is_empty() || ext.contains(['/', '\\', ':']) {
+        return Err("invalid signature extension".into());
+    }
+    Ok(ext)
 }

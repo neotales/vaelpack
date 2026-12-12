@@ -14,6 +14,402 @@ fn run_vpack(dir: &Path, args: &[&str]) -> std::process::Output {
 }
 
 #[test]
+fn custom_packager_cannot_reuse_stale_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(root.join("dist/bundle.bin"), "stale").unwrap();
+    fs::write(
+        root.join("vpack.js"),
+        r#"
+export default defineConfig({
+  project: { name: "example", version: "1.0.0" },
+  dist: "dist",
+  artifacts: [{ id: "app", path: "app.bin" }],
+  packages: [{ format: "custom", artifacts: ["app"], nameTemplate: "bundle.bin", run(ctx) {} }],
+  checksums: { algorithms: ["sha256"] },
+});
+"#,
+    )
+    .unwrap();
+    let output = run_vpack(root, &["release", "--skip-build"]);
+    assert!(!output.status.success(), "stale custom output was accepted");
+    assert_eq!(fs::read(root.join("dist/bundle.bin")).unwrap(), b"stale");
+}
+
+#[test]
+fn signing_repeat_requires_a_new_signature() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    let config = |command: &str, args: &str| {
+        format!(
+            r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+[sign]
+mode = 'command'
+cmd = '{command}'
+args = {args}
+artifacts = 'checksum'
+"
+        )
+    };
+    fs::write(
+        root.join("vpack.toml"),
+        config("cp", "['{artifact}', '{signature}']"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let out = run_vpack(root, &["release", "--skip-build"]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    fs::write(root.join("vpack.toml"), config("true", "[]")).unwrap();
+    let signature = root.join("dist/SHA256SUMS.sig");
+    let previous = fs::read(&signature).unwrap();
+    let out = run_vpack(root, &["release", "--skip-build"]);
+    assert!(!out.status.success(), "stale signature was accepted");
+    assert_eq!(fs::read(&signature).unwrap(), previous);
+    #[cfg(unix)]
+    {
+        fs::write(
+            root.join("vpack.toml"),
+            config("ln", "['-s', '{artifact}', '{signature}']"),
+        )
+        .unwrap();
+        let out = run_vpack(root, &["release", "--skip-build"]);
+        assert!(!out.status.success(), "signature symlink was accepted");
+        assert_eq!(fs::read(signature).unwrap(), previous);
+    }
+}
+
+#[test]
+fn shared_installer_payload_is_listed_once_with_split_checksums_and_signatures() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'install.sh'
+artifacts = ['app']
+[[package]]
+format = 'install.ps1'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+split = true
+[sign]
+mode = 'command'
+cmd = 'cp'
+args = ['{artifact}', '{signature}']
+artifacts = 'all'
+",
+    )
+    .unwrap();
+    for args in [
+        &["release", "--skip-build", "--dry-run"][..],
+        &["release", "--skip-build"][..],
+    ] {
+        let out = run_vpack(root, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let outputs = summary["outputs"].as_array().unwrap();
+        for suffix in [
+            "app.bin",
+            "app.bin.sha256",
+            "app.bin.sig",
+            "app.bin.sha256.sig",
+        ] {
+            assert_eq!(
+                outputs
+                    .iter()
+                    .filter(|p| p.as_str().unwrap().ends_with(suffix))
+                    .count(),
+                1,
+                "{suffix}"
+            );
+        }
+    }
+}
+
+#[test]
+fn renamed_checksum_does_not_reserve_default_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/SHA256SUMS"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'dist/SHA256SUMS'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+name_template = 'custom.sum'
+",
+    )
+    .unwrap();
+    let out = run_vpack(root, &["release", "--skip-build"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(root.join("dist/SHA256SUMS")).unwrap(), b"input");
+    assert!(root.join("dist/custom.sum").is_file());
+}
+
+#[test]
+fn local_publish_rejects_source_destination_alias_before_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+",
+    )
+    .unwrap();
+    let out = run_vpack(root, &["release", "--skip-build", "--publish-dir", "dist"]);
+    assert!(!out.status.success(), "source/destination alias accepted");
+    assert!(
+        !root.join("dist").exists(),
+        "packaging ran before alias rejection"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn local_publish_rejects_linked_destination_in_live_and_dry_run() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(root.join("protected"), "unchanged").unwrap();
+    fs::create_dir(root.join("published")).unwrap();
+    symlink("../protected", root.join("published/SHA256SUMS")).unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+",
+    )
+    .unwrap();
+    for dry in [true, false] {
+        let mut args = vec!["release", "--skip-build", "--publish-dir", "published"];
+        if dry {
+            args.push("--dry-run");
+        }
+        assert!(!run_vpack(root, &args).status.success());
+        assert_eq!(fs::read(root.join("protected")).unwrap(), b"unchanged");
+        assert!(!root.join("dist").exists());
+    }
+}
+
+#[test]
+fn unsafe_rendered_checksum_name_is_rejected_without_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+name_template = '../escape'
+",
+    )
+    .unwrap();
+    for dry in [true, false] {
+        let mut args = vec!["release", "--skip-build"];
+        if dry {
+            args.push("--dry-run");
+        }
+        assert!(!run_vpack(root, &args).status.success());
+        assert!(!root.join("escape").exists());
+        assert!(!root.join("dist").exists());
+    }
+}
+
+#[test]
+fn sbom_package_name_collision_fails_during_dry_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("app.bin"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'binary'
+artifacts = ['app']
+name_template = 'example-1.0.0.spdx.json'
+[sbom]
+formats = ['spdx']
+",
+    )
+    .unwrap();
+    assert!(!run_vpack(root, &["release", "--dry-run"]).status.success());
+    assert!(!root.join("dist").exists());
+}
+
+#[test]
+fn changelog_is_hashed_after_its_final_write_and_dry_run_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.org"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(root.join("app.bin"), "input").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "app.bin"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-qm", "feat: first"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'binary'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+[changelog]
+",
+    )
+    .unwrap();
+    let dry = run_vpack(root, &["release", "--skip-build", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(!root.join("dist").exists());
+    let out = run_vpack(root, &["release", "--skip-build"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let changelog = root.join("dist/CHANGELOG.md");
+    let digest = vaelpack_checksum::hash("sha256", &changelog).unwrap();
+    let sums = fs::read_to_string(root.join("dist/SHA256SUMS")).unwrap();
+    assert!(sums.contains(&format!("{digest}  CHANGELOG.md\n")));
+}
+
+#[test]
 fn all_formats_are_implemented_and_macos_pkg_works_from_vpack_ts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -669,4 +1065,145 @@ fn release_publishers_use_only_planned_regular_outputs() {
         assert!(!serialized.contains("stale-secret"), "{assets}");
         assert!(!serialized.contains("linked.tar.gz"), "{assets}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn release_dry_run_rejects_symlinked_distribution_without_touching_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("release-test-1.2.3.tar.gz"), "stale").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("dist")).unwrap();
+    let config = root.join("vpack.toml");
+    fs::write(
+        &config,
+        "schema = 1\ndist = 'dist'\n[project]\nname = 'release-test'\nversion = '1.2.3'\n[[package]]\nformat = 'tar.gz'\n",
+    )
+    .unwrap();
+
+    let output = run_vpack(
+        root,
+        &["release", "--config", config.to_str().unwrap(), "--dry-run"],
+    );
+    assert!(!output.status.success());
+    assert_eq!(
+        fs::read_to_string(outside.join("release-test-1.2.3.tar.gz")).unwrap(),
+        "stale"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn release_dry_run_rejects_symlinked_parent_and_output_file() {
+    for symlink_at in ["parent", "file"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("release-test-1.2.3.tar.gz"), "stale").unwrap();
+        let dist = root.join("dist");
+        if symlink_at == "parent" {
+            std::os::unix::fs::symlink(&outside, root.join("parent")).unwrap();
+        } else {
+            fs::create_dir(&dist).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("release-test-1.2.3.tar.gz"),
+                dist.join("release-test-1.2.3.tar.gz"),
+            )
+            .unwrap();
+        }
+        let dist_config = if symlink_at == "parent" {
+            "parent/dist"
+        } else {
+            "dist"
+        };
+        let config = root.join("vpack.toml");
+        fs::write(
+            &config,
+            format!("schema = 1\ndist = '{dist_config}'\n[project]\nname = 'release-test'\nversion = '1.2.3'\n[[package]]\nformat = 'tar.gz'\n"),
+        )
+        .unwrap();
+        let output = run_vpack(
+            root,
+            &["release", "--config", config.to_str().unwrap(), "--dry-run"],
+        );
+        assert!(
+            !output.status.success(),
+            "symlink type {symlink_at} accepted"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("release-test-1.2.3.tar.gz")).unwrap(),
+            "stale"
+        );
+    }
+}
+
+#[test]
+fn release_publish_dir_copies_generated_auxiliary_files_not_stale_dist_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("vpack.toml");
+    fs::write(
+        &config,
+        "schema = 1\ndist = 'dist'\n[project]\nname = 'release-test'\nversion = '1.2.3'\n[[artifact]]\nid = 'app'\npath = 'app.bin'\n[[package]]\nformat = 'tar.gz'\nartifacts = ['app']\n[checksum]\nalgorithms = ['sha256']\nsplit = true\nname_template = 'combined.custom'\n[sbom]\nformats = ['spdx', 'cyclonedx']\n[changelog]\n",
+    )
+    .unwrap();
+    fs::write(root.join("app.bin"), "payload").unwrap();
+    let git = Command::new("git")
+        .current_dir(root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(git.success());
+    Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.email", "test@example.invalid"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(root)
+        .args(["config", "user.name", "Test"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(root)
+        .args(["add", "app.bin"])
+        .status()
+        .unwrap();
+    Command::new("git")
+        .current_dir(root)
+        .args(["commit", "-qm", "feat: initial"])
+        .status()
+        .unwrap();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/stale.txt"), "not a release").unwrap();
+    let publish_dir = root.join("published");
+    let output = run_vpack(
+        root,
+        &[
+            "release",
+            "--config",
+            config.to_str().unwrap(),
+            "--publish-dir",
+            publish_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for name in [
+        "release-test-1.2.3.tar.gz",
+        "release-test-1.2.3.spdx.json",
+        "release-test-1.2.3.cdx.json",
+        "combined.custom",
+        "release-test-1.2.3.tar.gz.sha256",
+        "CHANGELOG.md",
+    ] {
+        assert!(publish_dir.join(name).is_file(), "missing {name}");
+    }
+    assert!(!publish_dir.join("stale.txt").exists());
 }

@@ -9,11 +9,10 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: [self-hosted, linux, x64]
+    runs-on: linux-amd64
     timeout-minutes: 60
     permissions:
       contents: read
-      actions: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -52,7 +51,7 @@ jobs:
           if-no-files-found: error
   publish-release:
     needs: build
-    runs-on: [self-hosted, linux, x64]
+    runs-on: linux-amd64
     timeout-minutes: 20
     permissions:
       contents: write
@@ -65,4 +64,5 @@ jobs:
       - name: Create GitHub release with assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
