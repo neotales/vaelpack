@@ -3455,7 +3455,7 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     }
     #[cfg(windows)]
     {
-        Ok(case_fold_output_identity(&resolved, tail.len())?)
+        case_fold_output_identity(&resolved, tail.len())
     }
     #[cfg(not(windows))]
     Ok(resolved)
@@ -3487,7 +3487,7 @@ fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Resul
                 folded.push(name);
             }
             Component::RootDir | Component::CurDir | Component::ParentDir => {
-                folded.push(component.as_os_str())
+                folded.push(component.as_os_str());
             }
         }
     }
@@ -3560,6 +3560,10 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
                 if !resolved.pop() {
                     return Err("cannot resolve output path".into());
                 }
+                #[cfg(windows)]
+                {
+                    unresolved_components = unresolved_components.saturating_sub(1);
+                }
             }
             Component::Normal(name) => {
                 resolved.push(name);
@@ -3567,20 +3571,25 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
                     Ok(_) => {
                         resolved = fs::canonicalize(&resolved)
                             .map_err(|e| io("cannot inspect output path", &resolved, e))?;
+                        #[cfg(windows)]
+                        {
+                            unresolved_components = 0;
+                        }
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        #[cfg(windows)]
+                        {
+                            unresolved_components += 1;
+                        }
+                    }
                     Err(error) => return Err(io("cannot inspect output path", &resolved, error)),
-                }
-                #[cfg(windows)]
-                if !resolved.exists() {
-                    unresolved_components += 1;
                 }
             }
         }
     }
     #[cfg(windows)]
     {
-        Ok(case_fold_output_identity(&resolved, unresolved_components)?)
+        case_fold_output_identity(&resolved, unresolved_components)
     }
     #[cfg(not(windows))]
     Ok(resolved)
@@ -5544,6 +5553,25 @@ pub fn validate_publish_files(files: &[PathBuf], output: &Path) -> Result<(), Er
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn legacy_output_identity_tracks_unresolved_components_after_parent_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("non-ascii-é");
+        std::fs::create_dir(&existing).unwrap();
+
+        let output = existing.join("missing").join("..").join("out");
+        let identity = super::legacy_output_identity(&output).unwrap();
+        assert!(identity.ends_with("OUT"), "{identity:?}");
+
+        let missing_non_ascii = temp.path().join("non-ascii-missing-ı");
+        let error = super::legacy_output_identity(&missing_non_ascii).unwrap_err();
+        assert!(
+            error.to_string().contains("non-ASCII characters"),
+            "{error}"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn output_path_allows_sealed_root_symlink_but_rejects_user_symlinks() {

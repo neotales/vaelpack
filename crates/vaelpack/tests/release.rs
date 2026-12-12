@@ -6015,26 +6015,57 @@ fn windows_build_package_and_matrix_isolation() {
     success(dir.path(), &["package"]);
     success(dir.path(), &["package"]);
     assert_eq!(fs::read(dir.path().join("built")).unwrap(), b"fixture");
+    fs::write(dir.path().join("source-windows-x86_64"), b"payload-x86_64").unwrap();
+    fs::write(
+        dir.path().join("source-windows-aarch64"),
+        b"payload-aarch64",
+    )
+    .unwrap();
     fs::write(
         dir.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy source-{os}-{arch} {out}'\n[[package]]\nformat='zip'\nartifacts=['a']"),
     )
     .unwrap();
     success(dir.path(), &["build"]);
     success(dir.path(), &["package"]);
-    for arch in ["x86_64", "aarch64"] {
+    for (arch, expected) in [
+        ("x86_64", b"payload-x86_64".as_slice()),
+        ("aarch64", b"payload-aarch64".as_slice()),
+    ] {
         assert_eq!(
             fs::read(dir.path().join(format!("built-windows-{arch}"))).unwrap(),
-            b"fixture"
+            expected
         );
-        assert!(
-            dir.path()
-                .join(format!("dist/hello-0.1.0-windows-{arch}.zip"))
-                .exists()
-        );
+        let package = dir
+            .path()
+            .join(format!("dist/hello-0.1.0-windows-{arch}.zip"));
+        assert!(package.exists());
+        let mut archive = zip::ZipArchive::new(fs::File::open(package).unwrap()).unwrap();
+        let mut contents = Vec::new();
+        archive
+            .by_name(&format!("built-windows-{arch}"))
+            .unwrap()
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, expected);
     }
 
     let rejection = tempfile::tempdir().unwrap();
+    fs::write(rejection.path().join("marker-source"), b"marker").unwrap();
+    fs::write(
+        rejection.path().join("vpack.toml"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='dist/App-{os}-{arch}.zip'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source marker.txt'\n[[package]]\nformat='zip'\nartifacts=['a']\nnameTemplate='dist/App.zip'\n"),
+    )
+    .unwrap();
+    let result = run(rejection.path(), &["build"]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("duplicate artifact or package output path")
+    );
+    assert!(!rejection.path().join("marker.txt").exists());
+    assert!(!rejection.path().join("dist").exists());
+
     fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
     let result = run(rejection.path(), &["build"]);
     assert!(!result.status.success());
