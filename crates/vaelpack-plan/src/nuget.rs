@@ -835,9 +835,10 @@ fn validate_assets(directory: &Path, metadata: &NugetMetadata) -> Result<Option<
         .get("packageFolders")
         .and_then(serde_json::Value::as_object)
         .ok_or("invalid nuget project assets")?;
-    let matches = folders
-        .keys()
-        .any(|folder| same_file::is_same_file(folder, &packages).unwrap_or(false));
+    let matches = folders.keys().any(|folder| {
+        fs::canonicalize(folder).is_ok_and(|path| path == packages)
+            && same_file::is_same_file(folder, &packages).unwrap_or(false)
+    });
     if !matches {
         return Err("nuget packages do not match the project restore assets".into());
     }
@@ -1905,6 +1906,8 @@ fn copy(source: &Path, destination: &Path) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    // Case-insensitive macOS APFS folds ß to ss, preventing these siblings from coexisting.
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn validate_assets_rejects_distinct_unicode_restore_cache_directories() {
         let temp = tempfile::tempdir().unwrap();
@@ -1913,6 +1916,39 @@ mod tests {
         fs::create_dir_all(assets.parent().unwrap()).unwrap();
         let packages = temp.path().join("straße");
         let distinct_packages = temp.path().join("strasse");
+        fs::create_dir(&packages).unwrap();
+        fs::create_dir(&distinct_packages).unwrap();
+        fs::write(
+            &assets,
+            serde_json::json!({
+                "packageFolders": {distinct_packages.to_string_lossy().into_owned(): {}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = NugetMetadata {
+            project: project.join("App.csproj"),
+            executable: temp.path().join("dotnet"),
+            package_id: "App".into(),
+            packages: Some(packages),
+        };
+        let error = super::validate_assets(&project, &metadata).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("nuget packages do not match the project restore assets"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validate_assets_rejects_mismatched_restore_cache_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let assets = project.join("obj/project.assets.json");
+        fs::create_dir_all(assets.parent().unwrap()).unwrap();
+        let packages = temp.path().join("cache-a");
+        let distinct_packages = temp.path().join("cache-b");
         fs::create_dir(&packages).unwrap();
         fs::create_dir(&distinct_packages).unwrap();
         fs::write(
@@ -1996,7 +2032,7 @@ mod tests {
             "artifact": [{
                 "id": "app",
                 "path": temp.path().join("nugetproj/out.bin"),
-                "rebuild": true
+                "build": {"tool": "command", "argv": "cmd /C copy source {out}"}
             }],
             "package": [{
                 "format": "nuget",
@@ -2006,6 +2042,13 @@ mod tests {
         }))
         .unwrap();
         let error = super::validate_writes(&plan).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("planned output is inside a NuGet project root"),
+            "{error}"
+        );
+        let error = crate::validate_outputs(&plan, true).unwrap_err();
         assert!(
             error
                 .to_string()

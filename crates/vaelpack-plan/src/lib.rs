@@ -2944,9 +2944,7 @@ fn run_uv_builder(
         .map_err(|e| io("cannot inspect uv project", Path::new("project"), e))?;
     let entry = fs::canonicalize(entry)
         .map_err(|e| io("cannot inspect uv entry", Path::new("entry"), e))?;
-    if !canonical_identity(&entry).starts_with(canonical_identity(&project)) || !entry.is_file() {
-        return Err("uv entry must be a file inside the project".into());
-    }
+    ensure_uv_entry_inside_project(&project, &entry)?;
     let dist = scratch.join("uv-dist");
     let work = scratch.join("uv-work");
     let spec = scratch.join("uv-spec");
@@ -2997,6 +2995,30 @@ fn run_uv_builder(
     }
     fs::copy(built, output).map_err(|e| io("cannot copy uv output", Path::new("output"), e))?;
     Ok(())
+}
+
+fn ensure_uv_entry_inside_project(project: &Path, entry: &Path) -> Result<(), Error> {
+    let project = fs::canonicalize(project)
+        .map_err(|e| io("cannot inspect uv project", Path::new("project"), e))?;
+    let entry = fs::canonicalize(entry)
+        .map_err(|e| io("cannot inspect uv entry", Path::new("entry"), e))?;
+    if canonical_identity(&entry).starts_with(canonical_identity(&project)) && entry.is_file() {
+        Ok(())
+    } else {
+        Err("uv entry must be a file inside the project".into())
+    }
+}
+
+fn ensure_output_outside_uv_projects(dest: &Path, uv_projects: &[PathBuf]) -> Result<(), Error> {
+    let resolved = output_identity(dest, false)?;
+    if uv_projects
+        .iter()
+        .any(|project| resolved.starts_with(project))
+    {
+        Err("planned output is inside an active uv project".into())
+    } else {
+        Ok(())
+    }
 }
 
 fn execute_uv_command(command: &mut std::process::Command) -> Result<(), Error> {
@@ -3806,13 +3828,7 @@ fn validate_builder_write_destinations(plan: &Plan, package_preflight: bool) -> 
     }
     for dest in &writes {
         if !uv_projects.is_empty() {
-            let resolved = canonical_identity(&output_identity(dest, false)?);
-            if uv_projects
-                .iter()
-                .any(|project| resolved.starts_with(project))
-            {
-                return Err("planned output is inside an active uv project".into());
-            }
+            ensure_output_outside_uv_projects(dest, &uv_projects)?;
             // An external hard link can alias any project source. Refuse all
             // existing multiply-linked writable files without traversing inputs.
             validate_writable_file(dest)?;
@@ -5677,22 +5693,28 @@ mod tests {
             "{error}"
         );
         let project_id = super::canonical_identity(&std::fs::canonicalize(&project).unwrap());
+        super::ensure_uv_entry_inside_project(&project, &entry).unwrap();
+        let outside_entry = temp.path().join("outside.py");
+        std::fs::write(&outside_entry, b"").unwrap();
+        let error = super::ensure_uv_entry_inside_project(&project, &outside_entry).unwrap_err();
         assert!(
-            super::output_identity(&temp.path().join("uvproj/out.bin"), false)
-                .unwrap()
-                .starts_with(&project_id)
+            error
+                .to_string()
+                .contains("uv entry must be a file inside the project"),
+            "{error}"
         );
+        let inside_output = temp.path().join("uvproj/out.bin");
+        let error = super::ensure_output_outside_uv_projects(&inside_output, &[project_id.clone()])
+            .unwrap_err();
         assert!(
-            super::canonical_identity(
-                &std::fs::canonicalize(temp.path().join("uvproj/main.py")).unwrap()
-            )
-            .starts_with(&project_id)
+            error
+                .to_string()
+                .contains("planned output is inside an active uv project"),
+            "{error}"
         );
-        assert!(
-            !super::output_identity(&temp.path().join("other/out.bin"), false)
-                .unwrap()
-                .starts_with(&project_id)
-        );
+        std::fs::create_dir(temp.path().join("other")).unwrap();
+        super::ensure_output_outside_uv_projects(&temp.path().join("other/out.bin"), &[project_id])
+            .unwrap();
     }
 
     #[cfg(windows)]
