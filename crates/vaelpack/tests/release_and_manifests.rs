@@ -477,7 +477,12 @@ export default defineConfig({
     run(ctx) { ctx.writeText(ctx.output, "new"); }
   } }],
   packages: [{ format: "install.sh", artifacts: ["app"] }],
-  checksums: { algorithms: ["sha256"] },
+  checksums: { algorithms: ["sha256"], split: true },
+  sbom: { formats: ["spdx"] },
+  sign: {
+    mode: "command", cmd: "cp", args: ["{artifact}", "{signature}"],
+    artifacts: "package", signatureExt: ".sig",
+  },
 });
 "#,
     )
@@ -507,6 +512,12 @@ export default defineConfig({
         1
     );
     assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"new");
+    assert!(root.join("dist/app.bin.sha256").is_file());
+    assert!(root.join("dist/app.bin.sig").is_file());
+    assert!(root.join("dist/example-1.0.0.spdx.json").is_file());
+    let sums = fs::read_to_string(root.join("dist/SHA256SUMS")).unwrap();
+    assert!(sums.contains("app.bin"), "{sums}");
+    assert!(sums.contains("install.sh"), "{sums}");
 }
 
 #[test]

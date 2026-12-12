@@ -1,6 +1,7 @@
 //! Experimental file-inventory CLI and explicitly selected schema lane.
+use std::process::Command;
 #[cfg(target_os = "linux")]
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 #[cfg(target_os = "linux")]
 fn command(dir: &Path) -> Command {

@@ -1,7 +1,9 @@
 //! Tests verifying all 10 supported language builders (`go`, `rust`/`cargo`, `odin`, `zig`,
 //! `dotnet`, `deno`, `bun`, `node`, `uv`, `ruby` Spinel AOT / wrapper / gem).
 
-use std::{fs, path::Path, process::Command};
+use std::path::Path;
+#[cfg(unix)]
+use std::{fs, process::Command};
 
 #[test]
 fn all_ten_builders_generate_expected_argv_and_aliases() {

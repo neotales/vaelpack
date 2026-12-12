@@ -4406,6 +4406,12 @@ pub fn planned_release_assets_for_run(
                     && !package_files.contains(&dest)
                 {
                     package_files.push(dest);
+                } else if build_missing
+                    && (artifact.rebuild || !artifact.path.is_file())
+                    && artifact.path.starts_with(&plan.dist)
+                    && !package_files.contains(&artifact.path)
+                {
+                    package_files.push(artifact.path.clone());
                 }
             }
         }
@@ -5037,6 +5043,20 @@ fn package_with_outputs_inner(
     } else {
         Vec::new()
     };
+    let installer_payloads: Vec<PathBuf> = if build_missing {
+        plan.packages
+            .iter()
+            .filter(|package| package.format.starts_with("install."))
+            .flat_map(|package| package.artifacts.iter())
+            .filter_map(|id| artifacts.get(id.as_str()))
+            .filter(|artifact| {
+                artifact.path.starts_with(&plan.dist) && built_outputs.contains(&artifact.path)
+            })
+            .map(|artifact| artifact.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     run_js_lifecycle_hook(plan, "before_package")?;
     fs::create_dir_all(&plan.dist)
         .map_err(|e| io("cannot create dist directory", &plan.dist, e))?;
@@ -5195,6 +5215,11 @@ fn package_with_outputs_inner(
             vaelpack_archive::write_with_options(&package.format, &dest, &paths, &opts)?;
         }
         outputs.push(dest);
+    }
+    for path in installer_payloads {
+        if !outputs.contains(&path) {
+            outputs.push(path);
+        }
     }
     if let Some(sbom_cfg) = &plan.sbom {
         let sbom_files = sbom::emit_for_release(
