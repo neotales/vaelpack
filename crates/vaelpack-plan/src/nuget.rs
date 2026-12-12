@@ -1906,6 +1906,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn validate_assets_rejects_distinct_unicode_restore_cache_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let assets = project.join("obj/project.assets.json");
+        fs::create_dir_all(assets.parent().unwrap()).unwrap();
+        let packages = temp.path().join("straße");
+        let distinct_packages = temp.path().join("strasse");
+        fs::create_dir(&packages).unwrap();
+        fs::create_dir(&distinct_packages).unwrap();
+        fs::write(
+            &assets,
+            serde_json::json!({
+                "packageFolders": {distinct_packages.to_string_lossy().into_owned(): {}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = NugetMetadata {
+            project: project.join("App.csproj"),
+            executable: temp.path().join("dotnet"),
+            package_id: "App".into(),
+            packages: Some(packages),
+        };
+        let error = super::validate_assets(&project, &metadata).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("nuget packages do not match the project restore assets"),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nuget_validate_assets_and_writes_handle_windows_case_variations() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("NugetProj");
+        fs::create_dir_all(project.join("obj")).unwrap();
+        let project_file = project.join("App.csproj");
+        fs::write(&project_file, "<Project />").unwrap();
+        let packages = temp.path().join("PkgCache");
+        fs::create_dir(&packages).unwrap();
+        fs::write(
+            project.join("obj/project.assets.json"),
+            serde_json::json!({
+                "packageFolders": {
+                    temp.path().join("PKGCACHE").to_string_lossy().into_owned(): {}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let metadata = NugetMetadata {
+            project: project_file.clone(),
+            executable: temp.path().join("dotnet.exe"),
+            package_id: "App".into(),
+            packages: Some(packages),
+        };
+        assert!(
+            super::validate_assets(&fs::canonicalize(&project).unwrap(), &metadata)
+                .unwrap()
+                .is_some()
+        );
+        let plan: Plan = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "project": {"name": "test", "version": "1.0.0"},
+            "artifact": [{
+                "id": "app",
+                "path": temp.path().join("nugetproj/out.bin"),
+                "rebuild": true
+            }],
+            "package": [{
+                "format": "nuget",
+                "artifacts": ["app"],
+                "nuget": metadata
+            }]
+        }))
+        .unwrap();
+        let error = super::validate_writes(&plan).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("planned output is inside a NuGet project root"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn duplicate_properties_are_rejected_case_insensitively() {
         let source = r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><PackAsTool>true</PackAsTool></PropertyGroup><PropertyGroup><PACKASTOOL>false</PACKASTOOL></PropertyGroup></Project>"#;
         let error = declarations(source).unwrap_err().to_string();

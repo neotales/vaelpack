@@ -5597,6 +5597,59 @@ pub fn validate_publish_files(files: &[PathBuf], output: &Path) -> Result<(), Er
 mod tests {
     #[cfg(windows)]
     #[test]
+    fn unicode_paths_strasse_and_eszet_are_not_conflated() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("straße");
+        let b = temp.path().join("strasse");
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert_ne!(
+            super::canonical_identity(&std::fs::canonicalize(&a).unwrap()),
+            super::canonical_identity(&std::fs::canonicalize(&b).unwrap())
+        );
+        assert_ne!(
+            super::input_identity(&a, false).unwrap(),
+            super::input_identity(&b, false).unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uv_containment_rejects_differently_cased_windows_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("UvProj");
+        std::fs::create_dir(&project).unwrap();
+        let entry = project.join("main.py");
+        let executable = temp.path().join("uv.exe");
+        let python = temp.path().join("python.exe");
+        std::fs::write(&entry, b"").unwrap();
+        std::fs::write(&executable, b"").unwrap();
+        std::fs::write(&python, b"").unwrap();
+        let plan: super::Plan = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "project": {"name": "test", "version": "1.0.0"},
+            "artifact": [{
+                "id": "app",
+                "path": temp.path().join("uvproj/out.bin"),
+                "build": {
+                    "tool": "uv",
+                    "entry": entry,
+                    "uv": {"project": project, "executable": executable, "python": python}
+                }
+            }]
+        }))
+        .unwrap();
+        let error = super::validate_builder_write_destinations(&plan, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("planned output is inside an active uv project"),
+            "{error}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn legacy_output_identity_tracks_unresolved_components_after_parent_dir() {
         let temp = tempfile::tempdir().unwrap();
         let existing = temp.path().join("non-ascii-é");
