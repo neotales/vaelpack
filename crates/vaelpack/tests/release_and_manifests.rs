@@ -431,6 +431,128 @@ fn git_repo_publisher_pushes_a_new_commit_to_local_bare_remote() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn git_repo_publisher_pushes_existing_unpushed_commit_on_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = root.join("repo");
+    let bare = root.join("remote.git");
+    fs::create_dir(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        ["config", "user.name", "Test"],
+        ["config", "user.email", "test@example.invalid"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let asset = root.join("manifest.txt");
+    fs::write(&asset, "ready\n").unwrap();
+    fs::copy(&asset, repo.join("manifest.txt")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "manifest.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "already committed"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["remote", "add", "origin"])
+            .arg(&bare)
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["push", "-u", "origin", "HEAD"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(&asset, "updated locally\n").unwrap();
+    fs::copy(&asset, repo.join("manifest.txt")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "manifest.txt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-m", "pending push"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = run_vpack(
+        root,
+        &[
+            "publish",
+            "--to",
+            "git-repo",
+            "--repo-dir",
+            repo.to_str().unwrap(),
+            "--file",
+            asset.to_str().unwrap(),
+            "--push",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["committed"], false);
+    assert_eq!(result["pushed"], true);
+    let pushed = Command::new("git")
+        .args(["--git-dir"])
+        .arg(&bare)
+        .args(["show", "HEAD:manifest.txt"])
+        .output()
+        .unwrap();
+    assert!(pushed.status.success());
+    assert_eq!(String::from_utf8_lossy(&pushed.stdout), "updated locally\n");
+}
+
+#[test]
 fn release_dry_run_plans_forge_vaelget_and_git_repo_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -480,4 +602,71 @@ fn release_dry_run_plans_forge_vaelget_and_git_repo_without_writing() {
     assert_eq!(summary["published"]["git_repo"]["dry_run"], true);
     assert!(!registry.exists());
     assert!(!git_repo.join("release.txt").exists());
+}
+
+#[test]
+fn release_publishers_use_only_planned_regular_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let config = root.join("vpack.toml");
+    fs::write(
+        &config,
+        "schema = 1\ndist = 'dist'\n[project]\nname = 'release-test'\nversion = '1.2.3'\n[[artifact]]\nid = 'app'\npath = 'app.bin'\n[[package]]\nformat = 'tar.gz'\nartifacts = ['app']\n",
+    ).unwrap();
+    fs::write(root.join("app.bin"), "release payload").unwrap();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(
+        root.join("dist/release-test-1.2.3.tar.gz"),
+        "planned package",
+    )
+    .unwrap();
+    fs::write(root.join("dist/stale-secret.txt"), "not a release").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        root.join("dist/stale-secret.txt"),
+        root.join("dist/linked.tar.gz"),
+    )
+    .unwrap();
+    let registry = root.join("registry");
+    let git_repo = root.join("git-repo");
+    fs::create_dir(&git_repo).unwrap();
+    let output = run_vpack(
+        root,
+        &[
+            "release",
+            "--config",
+            config.to_str().unwrap(),
+            "--dry-run",
+            "--publish-forge",
+            "github",
+            "--owner",
+            "owner",
+            "--repo",
+            "repo",
+            "--token-env",
+            "UNSET_RELEASE_TOKEN",
+            "--publish-vaelget",
+            registry.to_str().unwrap(),
+            "--publish-git-repo",
+            git_repo.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    for section in ["forge", "vaelget", "git_repo"] {
+        let key = if section == "forge" {
+            "assets"
+        } else {
+            "files"
+        };
+        let assets = &summary["published"][section][key];
+        let serialized = assets.to_string();
+        assert!(serialized.contains("release-test-1.2.3.tar.gz"), "{assets}");
+        assert!(!serialized.contains("stale-secret"), "{assets}");
+        assert!(!serialized.contains("linked.tar.gz"), "{assets}");
+    }
 }

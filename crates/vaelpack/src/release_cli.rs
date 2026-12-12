@@ -154,15 +154,13 @@ pub fn run_release(
 
     let mut published = serde_json::Map::new();
     if !skip_publish {
-        let assets: Vec<PathBuf> = if plan.dist.is_dir() {
-            fs::read_dir(&plan.dist)?
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let assets: Vec<PathBuf> = vaelpack_plan::release_output_paths(&plan)?
+            .into_iter()
+            .filter(|path| match fs::symlink_metadata(path) {
+                Ok(meta) => meta.file_type().is_file(),
+                Err(error) => dry_run && error.kind() == std::io::ErrorKind::NotFound,
+            })
+            .collect();
         if let Some(registry) = publish_vaelget {
             let files = if git_files.is_empty() {
                 assets.clone()
@@ -434,7 +432,7 @@ fn publish_git_repo_result(
             }
             committed = true;
         }
-        if committed && push {
+        if push {
             let push_result = Command::new("git")
                 .arg("-C")
                 .arg(&repo)

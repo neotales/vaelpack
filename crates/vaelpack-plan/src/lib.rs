@@ -4119,6 +4119,35 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
     Ok(filename)
 }
 
+/// Returns the explicitly planned files belonging to a release under `dist`.
+///
+/// The result includes configured package outputs, artifacts whose configured paths are
+/// inside `dist`, and requested checksums. It intentionally excludes unrelated files.
+///
+/// # Errors
+/// Returns an error when a package output name or checksum algorithm is invalid.
+pub fn release_output_paths(plan: &Plan) -> Result<Vec<PathBuf>, Error> {
+    let mut outputs = Vec::new();
+    for artifact in &plan.artifacts {
+        if artifact.path.starts_with(&plan.dist) && !outputs.contains(&artifact.path) {
+            outputs.push(artifact.path.clone());
+        }
+    }
+    for package in &plan.packages {
+        let path = plan.dist.join(package_filename(plan, package)?);
+        if !outputs.contains(&path) {
+            outputs.push(path);
+        }
+    }
+    for algorithm in &plan.checksum.algorithms {
+        let path = plan.dist.join(vaelpack_checksum::filename(algorithm)?);
+        if !outputs.contains(&path) {
+            outputs.push(path);
+        }
+    }
+    Ok(outputs)
+}
+
 fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> {
     if let Some(target) = &package.target
         && (!plan.targets.contains(target)

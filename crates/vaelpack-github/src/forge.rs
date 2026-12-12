@@ -213,10 +213,8 @@ pub fn publish_release(req: &ForgeReleaseRequest) -> Result<ForgeReleaseResult, 
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    if matches!(req.forge, ForgeKind::GitHub)
-        && let Some(upload_tmpl) = resp_json.get("upload_url").and_then(Value::as_str)
-    {
-        let upload_base = upload_tmpl.split('{').next().unwrap_or(upload_tmpl);
+    if matches!(req.forge, ForgeKind::GitHub) {
+        let upload_base = github_upload_base(&resp_json, req.api_base.as_deref())?;
         for asset in &req.assets {
             let name = asset
                 .file_name()
@@ -226,21 +224,26 @@ pub fn publish_release(req: &ForgeReleaseRequest) -> Result<ForgeReleaseResult, 
                 path: asset.clone(),
                 source,
             })?;
-            let upload_url = format!("{upload_base}?name={name}");
+            let separator = if upload_base.contains('?') { '&' } else { '?' };
+            let upload_url = format!("{upload_base}{separator}name={name}");
             let res = agent
                 .post(&upload_url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Content-Type", "application/octet-stream")
                 .set("User-Agent", concat!("vpack/", env!("CARGO_PKG_VERSION")))
                 .send_bytes(&bytes);
-            if let Err(ureq::Error::Status(code, _)) = res {
-                return Err(ForgeError::Http(format!(
-                    "asset upload for {name} returned HTTP {code}"
-                )));
-            } else if let Err(ureq::Error::Transport(_)) = res {
-                return Err(ForgeError::Http(format!(
-                    "asset upload transport error for {name}"
-                )));
+            match res {
+                Ok(_) => {}
+                Err(ureq::Error::Status(code, _)) => {
+                    return Err(ForgeError::Http(format!(
+                        "asset upload for {name} returned HTTP {code}"
+                    )));
+                }
+                Err(ureq::Error::Transport(_)) => {
+                    return Err(ForgeError::Http(format!(
+                        "asset upload transport error for {name}"
+                    )));
+                }
             }
         }
     }
@@ -253,6 +256,35 @@ pub fn publish_release(req: &ForgeReleaseRequest) -> Result<ForgeReleaseResult, 
         assets: planned.assets,
         html_url,
     })
+}
+
+fn github_upload_base<'a>(
+    response: &'a Value,
+    api_base: Option<&str>,
+) -> Result<&'a str, ForgeError> {
+    let upload = response
+        .get("upload_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ForgeError::Http("GitHub response omitted upload URL".into()))?;
+    let base = upload.split('{').next().unwrap_or(upload);
+    let host = |url: &str| {
+        url.strip_prefix("https://")
+            .and_then(|value| value.split('/').next())
+            .map(str::to_ascii_lowercase)
+    };
+    let upload_host = host(base);
+    let api_host = host(api_base.unwrap_or("https://api.github.com"));
+    let trusted = match api_host.as_deref() {
+        Some("api.github.com") => upload_host.as_deref() == Some("uploads.github.com"),
+        Some(host) => upload_host.as_deref() == Some(host),
+        None => false,
+    };
+    if !base.starts_with("https://") || !trusted {
+        return Err(ForgeError::Invalid(
+            "GitHub upload URL must use HTTPS on the configured API host".into(),
+        ));
+    }
+    Ok(base)
 }
 
 fn validate_request(req: &ForgeReleaseRequest) -> Result<(), ForgeError> {
@@ -340,5 +372,31 @@ mod tests {
             assert!(plan.dry_run);
             assert_eq!(plan.assets, vec!["app.tar.gz"]);
         }
+    }
+
+    #[test]
+    fn github_upload_url_is_required_https_and_host_scoped() {
+        assert!(github_upload_base(&json!({}), None).is_err());
+        assert!(
+            github_upload_base(
+                &json!({"upload_url": "http://uploads.github.com/release{?name,label}"}),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            github_upload_base(
+                &json!({"upload_url": "https://uploads.github.com/release{?name,label}"}),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            github_upload_base(
+                &json!({"upload_url": "https://attacker.invalid/upload"}),
+                Some("https://forge.example/api")
+            )
+            .is_err()
+        );
     }
 }

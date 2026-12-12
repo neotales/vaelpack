@@ -9,8 +9,8 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  check:
-    runs-on: [self-hosted, linux, amd64]
+  lint:
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -21,6 +21,16 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
       - run: cargo +1.100.0 fmt --all -- --check
       - run: cargo +1.100.0 clippy --workspace --all-targets -- -D warnings
+  test:
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
       - run: cargo +1.100.0 test --workspace
       - name: Test integration suite without default features
         run: cargo +1.100.0 test -p vaelpack --no-default-features --test release

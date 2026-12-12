@@ -160,3 +160,75 @@ fn forge_dry_run_supports_all_forges_and_custom_api_bases() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("must use https://"));
 }
+
+#[test]
+fn github_dry_run_rejects_insecure_api_base_and_shows_live_request_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let asset = dir.path().join("asset.tar.gz");
+    let notes = dir.path().join("notes.md");
+    fs::write(&asset, "asset").unwrap();
+    fs::write(&notes, "release notes").unwrap();
+    let args = [
+        "publish",
+        "--to",
+        "github",
+        "--owner",
+        "owner",
+        "--repo",
+        "repo",
+        "--tag",
+        "v1",
+        "--token-env",
+        "UNSET_TOKEN",
+        "--asset",
+        asset.to_str().unwrap(),
+        "--api-base",
+        "http://example.invalid",
+        "--dry-run",
+    ];
+    let rejected = run_vpack(dir.path(), &args);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("HTTPS"));
+
+    let output = run_vpack(
+        dir.path(),
+        &[
+            "publish",
+            "--to",
+            "github",
+            "--owner",
+            "owner",
+            "--repo",
+            "repo",
+            "--tag",
+            "v1",
+            "--token-env",
+            "UNSET_TOKEN",
+            "--asset",
+            asset.to_str().unwrap(),
+            "--api-base",
+            "https://api.example.invalid",
+            "--title",
+            "A title",
+            "--notes-file",
+            notes.to_str().unwrap(),
+            "--draft",
+            "--prerelease",
+            "--dry-run",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        result["request"]["endpoint"],
+        "https://api.example.invalid/repos/owner/repo/releases"
+    );
+    assert_eq!(result["request"]["title"], "A title");
+    assert_eq!(result["request"]["notes"], "release notes");
+    assert_eq!(result["request"]["draft"], true);
+    assert_eq!(result["request"]["prerelease"], true);
+}

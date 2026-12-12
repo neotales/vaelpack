@@ -9,7 +9,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: [self-hosted, linux, amd64]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
     permissions:
       contents: read
@@ -52,7 +52,7 @@ jobs:
           if-no-files-found: error
   publish-release:
     needs: build
-    runs-on: [self-hosted, linux, amd64]
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
     permissions:
       contents: write

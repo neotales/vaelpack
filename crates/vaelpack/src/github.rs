@@ -75,6 +75,33 @@ pub(crate) fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         };
         if dry_run {
             let plan = vaelpack_github::plan(&inputs)?;
+            let base = api_base.unwrap_or("https://api.github.com");
+            if !base.starts_with("https://")
+                || base[8..].is_empty()
+                || base[8..].starts_with('/')
+                || base[8..].contains('@')
+            {
+                return Err("API base URL must use HTTPS".into());
+            }
+            let body = notes_file.map(std::fs::read_to_string).transpose()?;
+            let endpoint = format!(
+                "{}/repos/{}/{}/releases",
+                base.trim_end_matches('/'),
+                inputs.owner,
+                inputs.repo
+            );
+            let settings = serde_json::json!({
+                "endpoint": endpoint,
+                "title": title.unwrap_or(inputs.tag.as_str()),
+                "notes": body,
+                "draft": draft,
+                "prerelease": prerelease,
+            });
+            let mut plan =
+                serde_json::to_value(plan).map_err(|_| "cannot serialize GitHub plan")?;
+            plan.as_object_mut()
+                .ok_or("invalid GitHub plan")?
+                .insert("request".into(), settings);
             println!(
                 "{}",
                 serde_json::to_string_pretty(&plan).map_err(|_| "cannot serialize GitHub plan")?
