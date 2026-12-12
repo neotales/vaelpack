@@ -1,6 +1,8 @@
 //! Experimental file-inventory CLI and explicitly selected schema lane.
+#[cfg(target_os = "linux")]
 use std::{fs, path::Path, process::Command};
 
+#[cfg(target_os = "linux")]
 fn command(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vpack"));
     command.current_dir(dir).args([

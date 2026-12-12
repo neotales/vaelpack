@@ -410,6 +410,326 @@ algorithms = ['sha256']
 }
 
 #[test]
+fn reused_installer_payload_is_not_reported_as_a_new_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/app.bin"), "input").unwrap();
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'dist/app.bin'
+[[package]]
+format = 'install.sh'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+split = true
+",
+    )
+    .unwrap();
+    let dry = run_vpack(root, &["release", "--skip-build", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let live = run_vpack(root, &["release", "--skip-build"]);
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(dry["outputs"], live["outputs"]);
+    assert!(
+        !live["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item.as_str().unwrap().ends_with("app.bin"))
+    );
+    assert!(!root.join("dist/app.bin.sha256").exists());
+}
+
+#[cfg(feature = "quickjs")]
+#[test]
+fn rebuilt_installer_payload_inside_dist_is_reported_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("dist")).unwrap();
+    fs::write(root.join("dist/app.bin"), "old").unwrap();
+    fs::write(
+        root.join("vpack.js"),
+        r#"
+export default defineConfig({
+  project: { name: "example", version: "1.0.0" },
+  dist: "dist",
+  artifacts: [{ id: "app", path: "dist/app.bin", rebuild: true, build: {
+    run(ctx) { ctx.writeText(ctx.output, "new"); }
+  } }],
+  packages: [{ format: "install.sh", artifacts: ["app"] }],
+  checksums: { algorithms: ["sha256"] },
+});
+"#,
+    )
+    .unwrap();
+    let dry = run_vpack(root, &["release", "--dry-run"]);
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let live = run_vpack(root, &["release"]);
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(dry["outputs"], live["outputs"]);
+    assert_eq!(
+        live["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str().unwrap().ends_with("app.bin"))
+            .count(),
+        1
+    );
+    assert_eq!(fs::read(root.join("dist/app.bin")).unwrap(), b"new");
+}
+
+#[test]
+fn explicit_changelog_without_git_fails_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("vpack.toml"),
+        "schema = 1\ndist = 'dist'\n[project]\nname = 'example'\nversion = '1.0.0'\n[changelog]\n",
+    )
+    .unwrap();
+    let output = run_vpack(root, &["release", "--skip-build"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("git"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(all(unix, feature = "quickjs"))]
+#[test]
+fn after_package_symlink_swap_is_rejected_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(root.join("app.bin"), "payload").unwrap();
+    fs::write(
+        root.join("vpack.js"),
+        r#"
+export default defineConfig({
+  project: { name: "example", version: "1.0.0" },
+  dist: "dist",
+  artifacts: [{ id: "app", path: "app.bin" }],
+  packages: [{ format: "tar.gz", artifacts: ["app"] }],
+  hooks: { afterPackage: [{
+    run(ctx) {
+      ctx.exec("sh", ["-c", "rm -rf dist && ln -s outside dist"]);
+    }
+  }] },
+});
+"#,
+    )
+    .unwrap();
+    let output = run_vpack(root, &["release", "--publish-dir", "published"]);
+    assert!(!output.status.success());
+    assert!(!root.join("published").exists());
+}
+
+#[test]
+fn explicit_changelog_is_checksummed_signed_and_planned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.org"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(root.join("app.bin"), "input").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "app.bin"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-qm", "feat: first"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+split = true
+[sign]
+mode = 'command'
+cmd = 'cp'
+args = ['{artifact}', '{signature}']
+artifacts = 'all'
+",
+    )
+    .unwrap();
+    let dry = run_vpack(
+        root,
+        &[
+            "release",
+            "--skip-build",
+            "--changelog-out",
+            "notes.md",
+            "--dry-run",
+        ],
+    );
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let live = run_vpack(
+        root,
+        &["release", "--skip-build", "--changelog-out", "notes.md"],
+    );
+    assert!(
+        live.status.success(),
+        "{}",
+        String::from_utf8_lossy(&live.stderr)
+    );
+    let dry: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let live: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(dry["outputs"], live["outputs"]);
+    let digest = vaelpack_checksum::hash("sha256", &root.join("notes.md")).unwrap();
+    assert!(
+        fs::read_to_string(root.join("dist/SHA256SUMS"))
+            .unwrap()
+            .contains(&format!("{digest}  notes.md\n"))
+    );
+    assert!(root.join("notes.md.sha256").exists());
+    assert!(root.join("notes.md.sig").exists());
+    assert!(root.join("notes.md.sha256.sig").exists());
+}
+
+#[test]
+fn changelog_sidecar_collision_is_rejected_before_packaging() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "user.email", "test@example.org"][..],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    fs::write(root.join("app.bin"), "input").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "app.bin"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-qm", "first"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        root.join("vpack.toml"),
+        r"
+schema = 1
+dist = 'dist'
+[project]
+name = 'example'
+version = '1.0.0'
+[[artifact]]
+id = 'app'
+path = 'app.bin'
+[[package]]
+format = 'tar.gz'
+artifacts = ['app']
+[checksum]
+algorithms = ['sha256']
+[sign]
+mode = 'command'
+cmd = 'cp'
+args = ['{artifact}', '{signature}']
+",
+    )
+    .unwrap();
+    for dry in [true, false] {
+        let mut args = vec![
+            "release",
+            "--skip-build",
+            "--changelog-out",
+            "dist/SHA256SUMS.sig",
+        ];
+        if dry {
+            args.push("--dry-run");
+        }
+        assert!(!run_vpack(root, &args).status.success());
+        assert!(!root.join("dist").exists());
+        assert_eq!(fs::read(root.join("app.bin")).unwrap(), b"input");
+    }
+}
+
+#[test]
 fn all_formats_are_implemented_and_macos_pkg_works_from_vpack_ts() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

@@ -4356,6 +4356,200 @@ pub fn planned_release_assets(plan: &Plan) -> Result<Vec<PathBuf>, Error> {
     complete_release_output_paths(plan)
 }
 
+/// Predicts files produced by a release, accounting for reused inputs.
+///
+/// `changelog` is the destination of an explicitly requested changelog that
+/// will be supplied to [`package_release_with_outputs`].
+///
+/// # Errors
+/// Returns an error for invalid paths, names, or signing configuration.
+#[allow(clippy::too_many_lines)]
+pub fn planned_release_assets_for_run(
+    plan: &Plan,
+    build_missing: bool,
+    changelog: Option<&Path>,
+) -> Result<Vec<PathBuf>, Error> {
+    let installer_destinations: std::collections::HashSet<PathBuf> = plan
+        .packages
+        .iter()
+        .filter(|package| package.format.starts_with("install."))
+        .flat_map(|package| package.artifacts.iter())
+        .filter_map(|id| plan.artifacts.iter().find(|artifact| &artifact.id == id))
+        .map(|artifact| {
+            artifact
+                .path
+                .file_name()
+                .map(|name| plan.dist.join(name))
+                .ok_or_else(|| Error::Invalid("invalid artifact filename".into()))
+        })
+        .collect::<Result<_, Error>>()?;
+    let mut package_files = Vec::new();
+    for package in &plan.packages {
+        if package.format.starts_with("install.") {
+            for id in &package.artifacts {
+                let artifact = plan
+                    .artifacts
+                    .iter()
+                    .find(|a| &a.id == id)
+                    .ok_or("unknown package artifact")?;
+                let dest = plan.dist.join(
+                    artifact
+                        .path
+                        .file_name()
+                        .ok_or("invalid artifact filename")?,
+                );
+                let reused =
+                    !build_missing && dest == artifact.path && dest.is_file() && !artifact.rebuild;
+                if !reused
+                    && output_identity(&dest, has_matrix(plan))?
+                        != input_identity(&artifact.path, has_matrix(plan))?
+                    && !package_files.contains(&dest)
+                {
+                    package_files.push(dest);
+                }
+            }
+        }
+        package_files.push(plan.dist.join(package_filename(plan, package)?));
+    }
+    if let Some(sbom) = &plan.sbom {
+        for format in &sbom.formats {
+            let suffix = match format.as_str() {
+                "spdx" => "spdx.json",
+                "cyclonedx" => "cdx.json",
+                _ => return Err("unsupported sbom format".into()),
+            };
+            package_files.push(plan.dist.join(format!(
+                "{}-{}.{}",
+                plan.project.name, plan.project.version, suffix
+            )));
+        }
+    }
+    if let Some(path) = changelog {
+        package_files.push(path.to_owned());
+    } else if plan.changelog.as_ref().is_some_and(|cfg| !cfg.disable)
+        && changelog::read_git_commits(Path::new("."), None, None).is_ok()
+    {
+        package_files.push(plan.dist.join("CHANGELOG.md"));
+    }
+    if !plan.checksum.algorithms.is_empty() {
+        let mut names = std::collections::HashSet::new();
+        for path in &package_files {
+            if !names.insert(path.file_name().ok_or("invalid output filename")?) {
+                return Err("checksum inputs have duplicate filenames".into());
+            }
+        }
+    }
+    let mut checksums = Vec::new();
+    for algorithm in &plan.checksum.algorithms {
+        if plan.checksum.split {
+            checksums.extend(
+                package_files
+                    .iter()
+                    .map(|p| PathBuf::from(format!("{}.{algorithm}", p.display()))),
+            );
+        }
+        checksums.push(plan.dist.join(checksum_filename(plan, algorithm)?));
+    }
+    let mut result = package_files.clone();
+    if let Some(sign) = &plan.sign {
+        let extension = pro::checked_signature_extension(
+            sign.signature_ext
+                .as_deref()
+                .unwrap_or(if sign.mode == "gpg" { ".asc" } else { ".sig" }),
+        )?;
+        let targets: Vec<&PathBuf> = match sign.artifacts.as_deref().unwrap_or("checksum") {
+            "all" => package_files.iter().chain(&checksums).collect(),
+            "package" => package_files.iter().collect(),
+            "checksum" => checksums.iter().collect(),
+            _ => return Err("unsupported signing artifact selector".into()),
+        };
+        result.extend(
+            targets
+                .into_iter()
+                .map(|p| PathBuf::from(format!("{}{extension}", p.display()))),
+        );
+    }
+    result.extend(checksums);
+    if build_missing {
+        for artifact in &plan.artifacts {
+            if artifact.path.starts_with(&plan.dist)
+                && (artifact.rebuild || !artifact.path.is_file())
+                && !result.contains(&artifact.path)
+                && !(installer_destinations.contains(&artifact.path)
+                    && !artifact.rebuild
+                    && artifact.path.is_file())
+            {
+                result.push(artifact.path.clone());
+            }
+        }
+        for binary in &plan.universal_binaries {
+            if binary.output.starts_with(&plan.dist) && !result.contains(&binary.output) {
+                result.push(binary.output.clone());
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Preflights an explicit changelog and its checksum and signature destinations.
+///
+/// # Errors
+/// Returns an error if any destination is unsafe or collides with another output or input.
+pub fn validate_release_changelog(plan: &Plan, path: &Path) -> Result<(), Error> {
+    let mut base = plan.clone();
+    base.changelog = None;
+    planned_release_assets_for_run(&base, false, Some(path))?;
+    let mut extra = vec![path.to_owned()];
+    let mut split = Vec::new();
+    if plan.checksum.split {
+        for algorithm in &plan.checksum.algorithms {
+            split.push(PathBuf::from(format!("{}.{algorithm}", path.display())));
+        }
+        extra.extend(split.iter().cloned());
+    }
+    if let Some(sign) = &plan.sign {
+        let ext = pro::checked_signature_extension(
+            sign.signature_ext
+                .as_deref()
+                .unwrap_or(if sign.mode == "gpg" { ".asc" } else { ".sig" }),
+        )?;
+        match sign.artifacts.as_deref().unwrap_or("checksum") {
+            "all" => {
+                extra.push(PathBuf::from(format!("{}{ext}", path.display())));
+                extra.extend(
+                    split
+                        .iter()
+                        .map(|p| PathBuf::from(format!("{}{ext}", p.display()))),
+                );
+            }
+            "package" => extra.push(PathBuf::from(format!("{}{ext}", path.display()))),
+            "checksum" => extra.extend(
+                split
+                    .iter()
+                    .map(|p| PathBuf::from(format!("{}{ext}", p.display()))),
+            ),
+            _ => return Err("unsupported signing artifact selector".into()),
+        }
+    }
+    validate_release_output_paths_with_extra(&base, &extra)?;
+    for destination in &extra {
+        let identity = output_identity(destination, has_matrix(plan))?;
+        for artifact in &plan.artifacts {
+            if identity == input_identity(&artifact.path, has_matrix(plan))? {
+                return Err("changelog destination aliases an artifact".into());
+            }
+            if destination.exists()
+                && artifact.path.exists()
+                && same_file::is_same_file(destination, &artifact.path)
+                    .map_err(|_| "cannot compare changelog destination")?
+            {
+                return Err("changelog destination aliases an artifact".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> {
     if let Some(target) = &package.target
         && (!plan.targets.contains(target)
@@ -4695,8 +4889,6 @@ fn copy_installer_artifacts(
             && !outputs.contains(&dest)
         {
             fs::copy(path, &dest).map_err(|e| io("cannot copy installer artifact", path, e))?;
-        }
-        if !outputs.contains(&dest) {
             outputs.push(dest);
         }
     }
@@ -4798,7 +4990,7 @@ pub fn package(plan: &Plan) -> Result<(), Error> {
 /// package, checksum, SBOM, changelog, or signing operations.
 #[allow(clippy::too_many_lines)]
 pub fn package_with_outputs(plan: &Plan) -> Result<Vec<PathBuf>, Error> {
-    package_with_outputs_inner(plan, true)
+    package_with_outputs_inner(plan, true, None)
 }
 
 /// Packages using only existing artifacts and returns outputs written.
@@ -4808,11 +5000,36 @@ pub fn package_with_outputs(plan: &Plan) -> Result<Vec<PathBuf>, Error> {
 /// # Errors
 /// Returns an error if an artifact is missing or packaging fails.
 pub fn package_prebuilt_with_outputs(plan: &Plan) -> Result<Vec<PathBuf>, Error> {
-    package_with_outputs_inner(plan, false)
+    package_with_outputs_inner(plan, false, None)
+}
+
+/// Packages a release with an already rendered changelog, before checksumming and signing.
+///
+/// # Errors
+/// Returns an error for unsafe output paths or failed packaging operations.
+pub fn package_release_with_outputs(
+    plan: &Plan,
+    build_missing: bool,
+    changelog: Option<(&Path, &str)>,
+) -> Result<Vec<PathBuf>, Error> {
+    if changelog.is_some() {
+        let mut base = plan.clone();
+        base.changelog = None;
+        package_with_outputs_inner(&base, build_missing, changelog)
+    } else {
+        package_with_outputs_inner(plan, build_missing, None)
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn package_with_outputs_inner(plan: &Plan, build_missing: bool) -> Result<Vec<PathBuf>, Error> {
+fn package_with_outputs_inner(
+    plan: &Plan,
+    build_missing: bool,
+    extra_changelog: Option<(&Path, &str)>,
+) -> Result<Vec<PathBuf>, Error> {
+    if let Some((path, _)) = extra_changelog {
+        validate_release_changelog(plan, path)?;
+    }
     preflight_package(plan)?;
     let artifacts: HashMap<_, _> = plan.artifacts.iter().map(|a| (a.id.as_str(), a)).collect();
     let built_outputs = if build_missing {
@@ -4989,10 +5206,19 @@ fn package_with_outputs_inner(plan: &Plan, build_missing: bool) -> Result<Vec<Pa
         )?;
         outputs.extend(sbom_files);
     }
-    if let Some(cl_cfg) = &plan.changelog
+    if let Some((path, content)) = extra_changelog {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|_| "cannot create changelog directory")?;
+        }
+        let (stage, staged) = staged_output(path)?;
+        fs::write(&staged, content).map_err(|_| "cannot write changelog")?;
+        install_staged_output(&staged, path)?;
+        drop(stage);
+        outputs.push(path.to_owned());
+    } else if let Some(cl_cfg) = &plan.changelog
         && !cl_cfg.disable
-        && let Ok(commits) = changelog::read_git_commits(Path::new("."), None, None)
     {
+        let commits = changelog::read_git_commits(Path::new("."), None, None)?;
         let md = changelog::format_changelog(&commits, cl_cfg)?;
         let cl_path = plan.dist.join("CHANGELOG.md");
         fs::write(&cl_path, md).map_err(|e| io("cannot write changelog", &cl_path, e))?;
@@ -5004,15 +5230,21 @@ fn package_with_outputs_inner(plan: &Plan, build_missing: bool) -> Result<Vec<Pa
         outputs.extend(signatures);
     }
     outputs.extend(checksum_files);
-    outputs.extend(
-        built_outputs
-            .into_iter()
-            .filter(|path| path.starts_with(&plan.dist)),
-    );
+    for path in built_outputs
+        .into_iter()
+        .filter(|path| path.starts_with(&plan.dist))
+    {
+        if !outputs.contains(&path) {
+            outputs.push(path);
+        }
+    }
     if let Some(hooks) = &plan.hooks {
         pro::run_command_hooks(&hooks.after, plan)?;
     }
     run_js_lifecycle_hook(plan, "after_package")?;
+    for path in &outputs {
+        validate_output_path(path)?;
+    }
     Ok(outputs)
 }
 
@@ -5113,7 +5345,7 @@ fn write_checksums(plan: &Plan, outputs: &[PathBuf]) -> Result<Vec<PathBuf>, Err
 /// # Errors
 /// Returns an error when the source or destination cannot be accessed.
 pub fn publish_dir(plan: &Plan, output: &Path) -> Result<(), Error> {
-    let planned = planned_release_assets(plan)?;
+    let planned = planned_release_assets_for_run(plan, true, None)?;
     validate_publish_files(&planned, output)?;
     let generated = package_with_outputs(plan)?;
     publish_files(&generated, output)

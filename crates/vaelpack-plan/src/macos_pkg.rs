@@ -348,6 +348,8 @@ pub fn write(
         fs::create_dir_all(&root_dir)
             .map_err(|e| io("cannot create pkgbuild root dir", &root_dir, e))?;
         for (rel, bytes, mode) in &payload_entries {
+            #[cfg(not(unix))]
+            let _ = mode;
             let file_path = root_dir.join(rel);
             if let Some(parent) = file_path.parent() {
                 fs::create_dir_all(parent)
