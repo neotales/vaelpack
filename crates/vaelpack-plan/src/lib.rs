@@ -3551,7 +3551,7 @@ fn legacy_output_identity(path: &Path) -> Result<PathBuf, Error> {
     reject_symlink_output_components(&absolute)?;
     let mut resolved = PathBuf::new();
     #[cfg(windows)]
-    let mut unresolved_components = 0;
+    let mut unresolved_components = 0usize;
     for component in absolute.components() {
         match component {
             Component::Prefix(_) | Component::RootDir => resolved.push(component),
