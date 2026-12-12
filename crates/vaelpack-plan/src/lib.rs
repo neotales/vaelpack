@@ -3461,6 +3461,37 @@ fn output_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     Ok(resolved)
 }
 
+pub(crate) fn canonical_identity(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut folded = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => {
+                    folded.push(fold_windows_component(prefix.as_os_str()));
+                }
+                Component::Normal(name) => {
+                    folded.push(fold_windows_component(name));
+                }
+                Component::RootDir | Component::CurDir | Component::ParentDir => {
+                    folded.push(component.as_os_str());
+                }
+            }
+        }
+        folded
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn fold_windows_component(name: &std::ffi::OsStr) -> String {
+    name.to_string_lossy().to_uppercase()
+}
+
 #[cfg(windows)]
 fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Result<PathBuf, Error> {
     use std::path::Component;
@@ -3471,8 +3502,7 @@ fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Resul
     for (index, component) in components.into_iter().enumerate() {
         match component {
             Component::Prefix(prefix) => {
-                let prefix = prefix.as_os_str().to_string_lossy().to_uppercase();
-                folded.push(prefix);
+                folded.push(fold_windows_component(prefix.as_os_str()));
             }
             Component::Normal(name) => {
                 let name = if index >= unresolved_start {
@@ -3482,7 +3512,7 @@ fn case_fold_output_identity(path: &Path, unresolved_components: usize) -> Resul
                         .ok_or("non-ASCII characters in Windows output paths are unsupported")?;
                     name.to_ascii_uppercase()
                 } else {
-                    name.to_string_lossy().to_uppercase()
+                    fold_windows_component(name)
                 };
                 folded.push(name);
             }
@@ -3507,10 +3537,9 @@ fn validated_build_temp_root(plan: &Plan) -> Result<Option<PathBuf>, Error> {
                 .uv
                 .as_ref()
                 .ok_or("uv builder requires uv settings")?;
-            projects.push(
-                fs::canonicalize(&uv.project)
-                    .map_err(|e| io("cannot inspect uv project", Path::new("project"), e))?,
-            );
+            projects.push(canonical_identity(fs::canonicalize(&uv.project).map_err(
+                |e| io("cannot inspect uv project", Path::new("project"), e),
+            )?));
         }
     }
     if projects.is_empty() {
@@ -3523,7 +3552,10 @@ fn validated_build_temp_root(plan: &Plan) -> Result<Option<PathBuf>, Error> {
             e,
         )
     })?;
-    if projects.iter().any(|project| root.starts_with(project)) {
+    if projects
+        .iter()
+        .any(|project| canonical_identity(root.clone()).starts_with(project))
+    {
         return Err("temporary directory is inside an active uv project".into());
     }
     Ok(Some(root))
@@ -3710,10 +3742,10 @@ fn validate_builder_write_destinations(plan: &Plan, package_preflight: bool) -> 
                     .uv
                     .as_ref()
                     .ok_or("uv builder requires uv settings")?;
-                uv_projects.push(
-                    fs::canonicalize(&uv.project)
-                        .map_err(|e| io("cannot inspect uv project", Path::new("project"), e))?,
-                );
+                uv_projects
+                    .push(canonical_identity(fs::canonicalize(&uv.project).map_err(
+                        |e| io("cannot inspect uv project", Path::new("project"), e),
+                    )?));
                 entries.push((
                     uv_inputs(builder, artifact.target.as_ref())?,
                     "uv entry aliases a writable output destination",
@@ -3993,9 +4025,9 @@ fn validate_debian_packages(plan: &Plan) -> Result<(), Error> {
 
 fn input_identity(path: &Path, matrix: bool) -> Result<PathBuf, Error> {
     match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => {
-            fs::canonicalize(path).map_err(|e| io("cannot inspect artifact", path, e))
-        }
+        Ok(metadata) if metadata.is_file() => fs::canonicalize(path)
+            .map(canonical_identity)
+            .map_err(|e| io("cannot inspect artifact", path, e)),
         Ok(_) => Err("artifact is not a file".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => output_identity(path, matrix),
         Err(error) => Err(io("cannot inspect artifact", path, error)),
@@ -5570,6 +5602,21 @@ mod tests {
             error.to_string().contains("non-ASCII characters"),
             "{error}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn existing_input_identity_matches_output_identity_case_insensitively() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("CaseSensitiveName.txt");
+        std::fs::write(&file, b"data").unwrap();
+        for matrix in [false, true] {
+            let differently_cased = temp.path().join("casesensitivename.TXT");
+            assert_eq!(
+                super::input_identity(&file, matrix).unwrap(),
+                super::output_identity(&differently_cased, matrix).unwrap()
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

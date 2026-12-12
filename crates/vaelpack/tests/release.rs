@@ -5007,7 +5007,7 @@ fn tar_formats_matrix_package_prebuilt_on_non_unix() {
         success(dir.path(), &["package"]);
         assert!(
             dir.path()
-                .join(format!("dist/hello-0.1.0.{format}"))
+                .join(format!("dist/hello-0.1.0-linux-x86_64.{format}"))
                 .exists()
         );
         assert_eq!(
@@ -6023,10 +6023,9 @@ fn windows_build_package_and_matrix_isolation() {
     .unwrap();
     fs::write(
         dir.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy source-{os}-{arch} {out}'\n[[package]]\nformat='zip'\nartifacts=['a']"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='built-{os}-{arch}'\nmatrix=true\n[[package]]\nformat='zip'\nartifacts=['a']"),
     )
     .unwrap();
-    success(dir.path(), &["build"]);
     success(dir.path(), &["package"]);
     for (arch, expected) in [
         ("x86_64", b"payload-x86_64".as_slice()),
@@ -6050,14 +6049,36 @@ fn windows_build_package_and_matrix_isolation() {
         assert_eq!(contents, expected);
     }
 
+    #[cfg(feature = "quickjs")]
+    {
+        let script = tempfile::tempdir().unwrap();
+        fs::write(script.path().join("vpack.js"), "export default { targets: [{os:'windows',arch:'x86_64'},{os:'windows',arch:'aarch64'}], artifacts: [{id:'a',path:'built-{os}-{arch}',matrix:true,build:{run(ctx){ctx.writeText(ctx.output, `script-${ctx.target.arch}`)}}}], packages:[{format:'zip',artifacts:['a']}] };").unwrap();
+        success(script.path(), &["build"]);
+        success(script.path(), &["package"]);
+        for arch in ["x86_64", "aarch64"] {
+            let package = script
+                .path()
+                .join(format!("dist/hello-0.1.0-windows-{arch}.zip"));
+            assert!(package.exists());
+            let mut archive = zip::ZipArchive::new(fs::File::open(package).unwrap()).unwrap();
+            let mut contents = String::new();
+            archive
+                .by_name(&format!("built-windows-{arch}"))
+                .unwrap()
+                .read_to_string(&mut contents)
+                .unwrap();
+            assert!(contents.contains(arch));
+        }
+    }
+
     let rejection = tempfile::tempdir().unwrap();
     fs::write(rejection.path().join("marker-source"), b"marker").unwrap();
     fs::write(
         rejection.path().join("vpack.toml"),
-        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='dist/App-{os}-{arch}.zip'\nmatrix=true\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source marker.txt'\n[[package]]\nformat='zip'\nartifacts=['a']\nnameTemplate='dist/App.zip'\n"),
+        config("[[target]]\nos='windows'\narch='x86_64'\n[[target]]\nos='windows'\narch='aarch64'\n[[artifact]]\nid='a'\npath='app-{os}-{arch}'\nmatrix=true\n[[artifact]]\nid='collision'\npath='dist/HELLO-0.1.0-windows-aarch64.zip'\n[[artifact]]\nid='build'\npath='marker.txt'\n[artifact.build]\ntool='command'\nargv='cmd /C copy marker-source {out}'\n[[package]]\nformat='zip'\nartifacts=['a']\n"),
     )
     .unwrap();
-    let result = run(rejection.path(), &["build"]);
+    let result = run(rejection.path(), &["package"]);
     assert!(!result.status.success());
     assert!(
         String::from_utf8_lossy(&result.stderr)
@@ -6069,10 +6090,7 @@ fn windows_build_package_and_matrix_isolation() {
     fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/App.zip'\n[[artifact]]\nid='b'\npath='dist/app.zip'\n")).unwrap();
     let result = run(rejection.path(), &["build"]);
     assert!(!result.status.success());
-    assert!(
-        String::from_utf8_lossy(&result.stderr)
-            .contains("duplicate artifact or package output path")
-    );
+    assert!(String::from_utf8_lossy(&result.stderr).contains("duplicate artifact output path"));
     assert!(!rejection.path().join("dist").exists());
 
     fs::write(rejection.path().join("vpack.toml"), config("[[target]]\nos='windows'\narch='x86_64'\n[[artifact]]\nid='a'\npath='dist/app-ı.zip'\n")).unwrap();

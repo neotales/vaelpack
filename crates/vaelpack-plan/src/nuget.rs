@@ -819,7 +819,9 @@ fn validate_assets(directory: &Path, metadata: &NugetMetadata) -> Result<Option<
             error,
         )
     })?;
-    if packages.starts_with(directory) {
+    if crate::canonical_identity(packages.clone())
+        .starts_with(crate::canonical_identity(directory.to_path_buf()))
+    {
         return Err("nuget packages must be outside the project directory".into());
     }
     let assets_text = fs::read_to_string(&assets).map_err(|error| {
@@ -835,9 +837,11 @@ fn validate_assets(directory: &Path, metadata: &NugetMetadata) -> Result<Option<
         .get("packageFolders")
         .and_then(serde_json::Value::as_object)
         .ok_or("invalid nuget project assets")?;
-    let matches = folders
-        .keys()
-        .any(|folder| fs::canonicalize(folder).is_ok_and(|path| path == packages));
+    let matches = folders.keys().any(|folder| {
+        fs::canonicalize(folder).is_ok_and(|path| {
+            crate::canonical_identity(path) == crate::canonical_identity(packages.clone())
+        })
+    });
     if !matches {
         return Err("nuget packages do not match the project restore assets".into());
     }
@@ -981,8 +985,9 @@ pub(crate) fn validate_writes(plan: &Plan) -> Result<(), Error> {
             error,
         )
     })?;
+    let temp = crate::canonical_identity(temp);
     for (root, _) in &roots {
-        if temp.starts_with(root) {
+        if temp.starts_with(crate::canonical_identity(root.clone())) {
             return Err("nuget temporary directory is inside a project root".into());
         }
     }
@@ -1020,9 +1025,9 @@ pub(crate) fn validate_writes(plan: &Plan) -> Result<(), Error> {
         writes.push(plan.dist.join(vaelpack_checksum::filename(algorithm)?));
     }
     for write in writes {
-        let identity = crate::output_identity(&write, false)?;
+        let identity = crate::canonical_identity(crate::output_identity(&write, false)?);
         for (root, project) in &roots {
-            if identity.starts_with(root) {
+            if identity.starts_with(crate::canonical_identity(root.clone())) {
                 return Err("planned output is inside a NuGet project root".into());
             }
             if fs::metadata(&write).is_ok()
@@ -1115,7 +1120,9 @@ fn scratch(directory: &Path) -> Result<tempfile::TempDir, Error> {
             error,
         )
     })?;
-    if temp_root.starts_with(directory) {
+    if crate::canonical_identity(temp_root.clone())
+        .starts_with(crate::canonical_identity(directory.to_path_buf()))
+    {
         return Err("nuget scratch directory is inside the project directory".into());
     }
     let scratch = tempfile::Builder::new()
