@@ -82,9 +82,20 @@ function New-InstallerStage {
         if ($LASTEXITCODE -ne 0) { throw 'Cannot create staging directory' }
         return $Dir
     }
-    # Inherit the ACL of the user's Windows temporary directory.
     $Dir = [IO.Path]::Combine($Temp, ('vpack-' + [Guid]::NewGuid().ToString('N')))
-    [IO.Directory]::CreateDirectory($Dir).FullName
+    $Acl = [Security.AccessControl.DirectorySecurity]::new()
+    $Acl.SetAccessRuleProtection($true, $false)
+    $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $Acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $Identity.User, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    } finally { $Identity.Dispose() }
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [void][IO.Directory]::CreateDirectory($Dir, $Acl)
+    } else {
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($Dir), $Acl)
+    }
+    $Dir
 }
 
 function Assert-SelfTestRejection([scriptblock]$Action, [string]$ExpectedError) {
@@ -102,7 +113,7 @@ function Test-LinkedBinDirectory([string]$Stage) {
     [void][IO.Directory]::CreateDirectory($Real)
     if ($OnWindows) {
         # A junction exercises the same reparse guard without symlink privileges.
-        New-Item -ItemType Junction -Path $Link -Target $Real | Out-Null
+        New-Item -ItemType Junction -Path $Link -Value $Real | Out-Null
     } else {
         & ln -s -- real $Link
         if ($LASTEXITCODE -ne 0) { throw 'Cannot create self-test symlink' }

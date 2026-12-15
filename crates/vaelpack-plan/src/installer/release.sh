@@ -127,9 +127,10 @@ extract_verified_payload() {
 }
 
 test_tar_rejection() {
-    local error
+    local digest error
     printf '%b' "$1" > "$download_stage/archive"
-    if error=$( (extract_verified_payload "$(hash_file "$download_stage/archive")") 2>&1); then
+    digest=$(hash_file "$download_stage/archive") || die 'cannot hash archive fixture'
+    if error=$( (extract_verified_payload "$digest") 2>&1); then
         die "archive self-test expected rejection: $2"
     fi
     [[ "$error" = *"$2"* && ! -e "$download_stage/payload" ]] || die "archive self-test failed: $error"
@@ -138,12 +139,13 @@ test_tar_rejection() {
 self_test() {
     new_stage
     local digest=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
-    local error
+    local archive_digest error
     ext=tar.gz archive_bin=sample
     printf '%b' "$TestTarGood" > "$download_stage/archive"
     if error=$( (extract_verified_payload "wrong") 2>&1); then die 'checksum self-test failed'; fi
     [[ "$error" = 'SHA-256 mismatch' && ! -e "$download_stage/payload" ]] || die 'checksum self-test failed'
-    extract_verified_payload "$(hash_file "$download_stage/archive")"
+    archive_digest=$(hash_file "$download_stage/archive") || die 'cannot hash archive fixture'
+    extract_verified_payload "$archive_digest"
     verify_digest "$download_stage/payload" "$digest"
     rm -- "$download_stage/payload"
     test_tar_rejection "$TestTarTraversal" 'unsafe archive path'

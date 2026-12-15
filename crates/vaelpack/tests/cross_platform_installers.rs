@@ -318,7 +318,7 @@ fn ps_local_rejects_junction(root: &Path, interpreter: &str, xdg: &Path) {
     let link = root.join("ps-junction");
     fs::write(
         root.join("junction.ps1"),
-        "param($Link, $Target)\n$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Junction -Path $Link -Target $Target",
+        "param($Link, $Target)\n$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Junction -Path $Link -Value $Target",
     )
     .unwrap();
     expect_ok(
@@ -439,13 +439,14 @@ fn ps_execution(interpreter: &str) {
     );
     assert!(pinned.contains("https://example.org/raw"));
     assert!(pinned.contains("pinned-prefix"));
-    ps_download_guards(root, interpreter);
+    ps_pinned_download_guards(root, interpreter);
+    ps_release_zip_install(root, interpreter);
     #[cfg(target_os = "macos")]
     ps_macos_system_aliases(root, interpreter);
     assert!(!root.join("executed").exists());
 }
 
-fn ps_download_guards(root: &Path, interpreter: &str) {
+fn ps_pinned_download_guards(root: &Path, interpreter: &str) {
     let pinned = fs::read_to_string(root.join(PINNED_PS)).unwrap();
     let dest = root.join("no-download");
     fs::write(
@@ -499,6 +500,53 @@ fn ps_download_guards(root: &Path, interpreter: &str) {
     assert!(!dest.exists());
 }
 
+fn ps_release_zip_install(root: &Path, interpreter: &str) {
+    let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
+    let mocked = release.replace(
+        "function Save-Https",
+        "function Save-Https([Uri]$Uri, [string]$Path, [long]$Limit) {
+    Assert-HttpsUri $Uri
+    [IO.File]::Copy([IO.Path]::Combine($env:TEST_RELEASE, $Uri.Segments[-1]), $Path)
+}
+function Unused-HttpTransport",
+    );
+    assert_ne!(mocked, release);
+    fs::write(root.join("release-offline.ps1"), &mocked).unwrap();
+    let assets = root.join("release-assets");
+    fs::create_dir(&assets).unwrap();
+    let archive = "my-app-1.2.3-windows-amd64.zip";
+    fs::copy(root.join("dist").join(archive), assets.join(archive)).unwrap();
+    let digest = vaelpack_checksum::hash("sha256", &assets.join(archive)).unwrap();
+    fs::write(
+        assets.join("SHA256SUMS.txt"),
+        format!("{digest}  {archive}\n"),
+    )
+    .unwrap();
+    let dest = root.join("zip-dest");
+    let run = || {
+        let mut command = ps(root, interpreter, "release-offline.ps1");
+        command
+            .args([
+                "-Version",
+                "1.2.3",
+                "-Os",
+                "windows",
+                "-Arch",
+                "amd64",
+                "-InstallDir",
+            ])
+            .arg(&dest)
+            .env("TEST_RELEASE", &assets);
+        command
+    };
+    expect_ok(run().output().unwrap());
+    assert_payload(&dest, "my-app.exe");
+    let tampered = format!("{:064}  {archive}\n", 0);
+    fs::write(assets.join("SHA256SUMS.txt"), tampered).unwrap();
+    expect_error(&run().arg("-Force").output().unwrap(), "SHA-256 mismatch");
+    assert_payload(&dest, "my-app.exe");
+}
+
 #[cfg(target_os = "macos")]
 fn macos_alias_tempdirs() -> Vec<(tempfile::TempDir, std::path::PathBuf)> {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
@@ -533,6 +581,29 @@ fn ps_macos_system_aliases(root: &Path, interpreter: &str) {
         );
         assert_payload(&bin, "my-app");
     }
+    // Simulate a redirected alias without altering the sealed system volume.
+    let script = fs::read_to_string(root.join("pinned-http.ps1")).unwrap();
+    let mocked = script.replace(
+        "function Get-InstallItem",
+        "function Get-InstallItem([string]$Path) {
+    if ($Path -ceq '/tmp') {
+        return [pscustomobject]@{ Attributes = [IO.FileAttributes]::ReparsePoint;
+            PSIsContainer = $true; LinkTarget = 'private/var' }
+    }
+    Get-RealInstallItem $Path
+}
+function Get-RealInstallItem",
+    );
+    fs::write(root.join("pinned-alias.ps1"), mocked).unwrap();
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    expect_error(
+        &ps(root, interpreter, "pinned-alias.ps1")
+            .arg("-InstallDir")
+            .arg(tmp.path().join("bin"))
+            .output()
+            .unwrap(),
+        "reparse point",
+    );
 }
 
 #[cfg(unix)]
