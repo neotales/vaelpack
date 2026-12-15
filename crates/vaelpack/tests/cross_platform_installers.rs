@@ -885,7 +885,7 @@ fn ps_release_https_redirect(root: &Path, interpreter: &str) {
     // remain untouched.
     let mocked = release.replace(
         "$Client = [Net.Http.HttpClient]::new($Handler)",
-        "if ($PSVersionTable.PSEdition -eq 'Desktop') {\n        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }\n    } else {\n        $Handler.ServerCertificateCustomValidationCallback = { param($Sender, $Certificate, $Chain, $SslPolicyErrors) $true }\n    }\n    $Client = [Net.Http.HttpClient]::new($Handler)",
+        "if ($PSVersionTable.PSEdition -eq 'Desktop') {\n        if (!('TestTlsBypass' -as [type])) {\n            Add-Type 'using System.Net; public static class TestTlsBypass { public static void Allow() { ServicePointManager.ServerCertificateValidationCallback = (s, c, ch, e) => true; } }'\n        }\n        [TestTlsBypass]::Allow()\n    } else {\n        $Handler.ServerCertificateCustomValidationCallback = [Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator\n    }\n    $Client = [Net.Http.HttpClient]::new($Handler)",
     );
     assert_ne!(mocked, release);
     assert!(mocked.contains("AllowAutoRedirect = $false"));
