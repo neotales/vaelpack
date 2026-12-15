@@ -57,11 +57,17 @@ function sleepSync(seconds: string): void {
 // pinned-version path, which serves files from the verify directory.
 function serverPyLines(): string[] {
   return [
-    'import ssl, sys',
+    'import ssl, sys, traceback',
     'from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer',
     'from pathlib import Path',
     'from urllib.parse import urlparse',
-    'verify_dir, cert, key, ready, ver = sys.argv[1:6]',
+    'verify_dir, cert, key, ready, ver, log_path = sys.argv[1:7]',
+    'def log(message):',
+    '    try:',
+    '        with open(log_path, "a", encoding="utf-8") as log_file:',
+    '            log_file.write(message + "\\n")',
+    '    except OSError:',
+    '        pass',
     'class Handler(BaseHTTPRequestHandler):',
     '    def do_GET(self):',
     '        path = urlparse(self.path).path',
@@ -85,12 +91,19 @@ function serverPyLines(): string[] {
     '        self.end_headers()',
     '    def log_message(self, format, *args):',
     '        pass',
-    'server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)',
-    'ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)',
-    'ctx.load_cert_chain(cert, key)',
-    'server.socket = ctx.wrap_socket(server.socket, server_side=True)',
-    'Path(ready).write_text(str(server.server_address[1]))',
-    'server.serve_forever()',
+    'class Server(ThreadingHTTPServer):',
+    '    def handle_error(self, request, client_address):',
+    '        log(traceback.format_exc())',
+    'try:',
+    '    server = Server(("127.0.0.1", 0), Handler)',
+    '    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)',
+    '    ctx.load_cert_chain(cert, key)',
+    '    server.socket = ctx.wrap_socket(server.socket, server_side=True)',
+    '    Path(ready).write_text(str(server.server_address[1]))',
+    '    server.serve_forever()',
+    'except BaseException:',
+    '    log(traceback.format_exc())',
+    '    raise',
     '',
   ];
 }
@@ -110,16 +123,16 @@ function loopbackLatestSmoke(verifyDir: string, version: string, root: string): 
     '-addext', 'subjectAltName=IP:127.0.0.1',
   ]);
   const logPath = join(root, 'server.log');
-  const serverArgs = [serverPy, verifyDir, cert, key, portFile, version]
-    .map((a) => JSON.stringify(a))
-    .join(' ');
-  const server = spawn('sh', ['-c', `exec python3 ${serverArgs} > ${JSON.stringify(logPath)} 2>&1`], {
-    stdio: 'ignore',
-  });
+  const server = spawn(
+    'python3',
+    [serverPy, verifyDir, cert, key, portFile, version, logPath],
+    { stdio: 'ignore' },
+  );
   try {
     for (let i = 0; i < 50 && !existsSync(portFile); i++) sleepSync('0.1');
     if (!existsSync(portFile)) {
-      throw new Error(`loopback HTTPS server did not become ready (see ${join(root, 'server.log')})`);
+      const log = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
+      throw new Error(`loopback HTTPS server did not become ready (log ${logPath}):\n${log}`);
     }
     const port = readFileSync(portFile, 'utf8').trim();
     const realCurl = runText('sh', ['-c', 'command -v curl']).trim();
@@ -127,11 +140,19 @@ function loopbackLatestSmoke(verifyDir: string, version: string, root: string): 
     const shimDir = join(root, 'shim');
     mkdirSync(shimDir, { recursive: true });
     const shim = join(shimDir, 'curl');
-    writeFileSync(shim, `#!/usr/bin/env bash\nexec ${JSON.stringify(realCurl)} --cacert ${JSON.stringify(cert)} "$@"\n`);
+    writeFileSync(
+      shim,
+      '#!/usr/bin/env bash\nexec "$VPACK_SMOKE_CURL" --cacert "$VPACK_SMOKE_CACERT" "$@"\n',
+    );
     chmodSync(shim, 0o755);
     const baseUrl = `https://127.0.0.1:${port}/neotales/vaelpack/releases/download`;
     runText('bash', [installSh, '--base-url', baseUrl, '--install-dir', smokeBin], {
-      env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}` },
+      env: {
+        ...process.env,
+        PATH: `${shimDir}:${process.env.PATH ?? ''}`,
+        VPACK_SMOKE_CURL: realCurl,
+        VPACK_SMOKE_CACERT: cert,
+      },
     });
     assertEq('smoke vpack --version', runText(join(smokeBin, 'vpack'), ['--version']), `vpack ${version}`);
   } finally {

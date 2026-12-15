@@ -954,46 +954,63 @@ fn ps_release_rejects_tar_listing_bomb(root: &Path, interpreter: &str) {
     fs::create_dir(&assets).unwrap();
     let archive_name = "my-app-1.2.3-linux-amd64-glibc.tar.gz";
     let archive = assets.join(archive_name);
-    // 25,000 short entries trip the entry-count cap first; 9,000 wide
-    // entries stay under it but exceed 4 MiB of listing text.
-    for (stem, count, repeat, message) in [
-        ("count", 25_000u32, 195usize, "Too many archive entries"),
-        (
-            "bytes",
-            9_000u32,
-            495usize,
-            "Archive listing exceeds size limit",
-        ),
-    ] {
-        write_tar_gz_named_entries(&archive, count, repeat);
+    let run = |dest: &Path| {
+        let mut command = ps(root, interpreter, "release-listing-bomb.ps1");
+        command
+            .args([
+                "-Os",
+                "linux",
+                "-Arch",
+                "amd64",
+                "-Libc",
+                "glibc",
+                "-Version",
+                "1.2.3",
+                "-InstallDir",
+            ])
+            .arg(dest)
+            .env("TEST_RELEASE", &assets);
+        command
+    };
+    let write_manifest = || {
         let digest = vaelpack_checksum::hash("sha256", &archive).unwrap();
         fs::write(
             assets.join("SHA256SUMS.txt"),
             format!("{digest}  {archive_name}\n"),
         )
         .unwrap();
-        let dest = root.join(format!("listing-bomb-{stem}-dest"));
-        expect_error(
-            &ps(root, interpreter, "release-listing-bomb.ps1")
-                .args([
-                    "-Os",
-                    "linux",
-                    "-Arch",
-                    "amd64",
-                    "-Libc",
-                    "glibc",
-                    "-Version",
-                    "1.2.3",
-                    "-InstallDir",
-                ])
-                .arg(&dest)
-                .env("TEST_RELEASE", &assets)
-                .output()
-                .unwrap(),
-            message,
-        );
-        assert!(!dest.exists());
-    }
+    };
+    // A single PAX long-path entry expands to one listing line far larger
+    // than 4 MiB while the gzip archive itself is only a few KiB.
+    write_pax_long_path_tar_gz(&archive, 4_600_000);
+    write_manifest();
+    let dest = root.join("listing-bomb-pax-dest");
+    expect_error(
+        &run(&dest).output().unwrap(),
+        "Archive listing exceeds size limit",
+    );
+    assert!(!dest.exists());
+    // Exact entry-count boundary: 9,999 empty files plus the real executable
+    // is 10,000 entries and must install. 10,001 entries must be rejected.
+    write_tar_gz_named_entries(&archive, 9_999, 0);
+    write_manifest();
+    let dest = root.join("listing-bomb-limit-dest");
+    expect_ok(run(&dest).output().unwrap());
+    assert_payload(&dest, "my-app");
+    write_tar_gz_named_entries(&archive, 10_000, 0);
+    write_manifest();
+    let dest = root.join("listing-bomb-over-dest");
+    expect_error(&run(&dest).output().unwrap(), "Too many archive entries");
+    assert!(!dest.exists());
+    // 9,000 wide entries stay under the entry cap but exceed 4 MiB total.
+    write_tar_gz_named_entries(&archive, 9_000, 495);
+    write_manifest();
+    let dest = root.join("listing-bomb-bytes-dest");
+    expect_error(
+        &run(&dest).output().unwrap(),
+        "Archive listing exceeds size limit",
+    );
+    assert!(!dest.exists());
 }
 
 fn ps_release_https_redirect(root: &Path, interpreter: &str) {
@@ -1115,6 +1132,38 @@ function Get-RealInstallItem",
             .unwrap(),
         "reparse point",
     );
+}
+
+#[cfg(any(unix, windows))]
+fn write_pax_long_path_tar_gz(path: &Path, path_len: usize) {
+    let file = fs::File::create(path).unwrap();
+    let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(gzip);
+    let long_path = "a".repeat(path_len);
+    let mut record_len = long_path.len() + 7;
+    loop {
+        let total = long_path.len() + 7 + record_len.to_string().len();
+        if total == record_len {
+            break;
+        }
+        record_len = total;
+    }
+    let record = format!("{record_len} path={long_path}\n");
+    assert_eq!(record.len(), record_len);
+    let mut pax_header = tar::Header::new_ustar();
+    pax_header.set_entry_type(tar::EntryType::XHeader);
+    pax_header.set_mode(0o644);
+    pax_header.set_size(u64::try_from(record.len()).unwrap());
+    pax_header.set_path("PaxHeaders/my-app").unwrap();
+    pax_header.set_cksum();
+    builder.append(&pax_header, record.as_bytes()).unwrap();
+    let mut header = tar::Header::new_ustar();
+    header.set_mode(0o644);
+    header.set_size(0);
+    header.set_path("my-app").unwrap();
+    header.set_cksum();
+    builder.append(&header, std::io::empty()).unwrap();
+    builder.into_inner().unwrap().finish().unwrap();
 }
 
 #[cfg(any(unix, windows))]

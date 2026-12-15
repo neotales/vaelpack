@@ -118,21 +118,43 @@ function Read-TarLines([string]$TarPath, [string]$Stage, [string]$Arguments) {
     $Info.RedirectStandardOutput = $true
     $Process = [Diagnostics.Process]::new()
     $Process.StartInfo = $Info
+    $Mem = [IO.MemoryStream]::new()
     $Lines = [Collections.Generic.List[string]]::new()
     try {
         [void]$Process.Start()
-        $Chars = 0L
-        while ($true) {
-            $Line = $Process.StandardOutput.ReadLine()
-            if ($null -eq $Line) { break }
-            $Lines.Add($Line)
-            $Chars += $Line.Length + 1
-            if ($Chars -gt 4194304) {
+        $Buffer = [byte[]]::new(8192)
+        $TotalBytes = 0L
+        $LineCount = 0
+        $InLine = $false
+        while (($Read = $Process.StandardOutput.BaseStream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            $TotalBytes += $Read
+            if ($TotalBytes -gt 4194304) {
                 try { $Process.Kill() } catch {}
                 $Process.WaitForExit()
                 throw 'Archive listing exceeds size limit'
             }
-            if ($Lines.Count -ge 10000) {
+            $Pos = 0
+            while ($Pos -lt $Read) {
+                $Next = [Array]::IndexOf($Buffer, [byte]10, $Pos, $Read - $Pos)
+                if ($Next -lt 0) {
+                    $InLine = $true
+                    break
+                }
+                if ($Next -gt $Pos) { $InLine = $true }
+                $LineCount++
+                if ($LineCount -gt 10000) {
+                    try { $Process.Kill() } catch {}
+                    $Process.WaitForExit()
+                    throw 'Too many archive entries'
+                }
+                $InLine = $false
+                $Pos = $Next + 1
+            }
+            $Mem.Write($Buffer, 0, $Read)
+        }
+        if ($InLine) {
+            $LineCount++
+            if ($LineCount -gt 10000) {
                 try { $Process.Kill() } catch {}
                 $Process.WaitForExit()
                 throw 'Too many archive entries'
@@ -140,11 +162,20 @@ function Read-TarLines([string]$TarPath, [string]$Stage, [string]$Arguments) {
         }
         $Process.WaitForExit()
         if ($Process.ExitCode -ne 0) { throw 'Cannot list archive' }
+        $Mem.Position = 0
+        $Reader = [IO.StreamReader]::new($Mem, [Text.Encoding]::UTF8, $true)
+        try {
+            while ($null -ne ($Line = $Reader.ReadLine())) { $Lines.Add($Line) }
+        } finally { $Reader.Dispose() }
     } finally {
-        if (!$Process.HasExited) {
-            try { $Process.Kill(); $Process.WaitForExit() } catch {}
-        }
+        try {
+            if (!$Process.HasExited) {
+                $Process.Kill()
+                $Process.WaitForExit()
+            }
+        } catch {}
         $Process.Dispose()
+        $Mem.Dispose()
     }
     return ,$Lines.ToArray()
 }
