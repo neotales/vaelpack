@@ -8,7 +8,7 @@ Embedded VaelJS configuration runtime for TypeScript/JavaScript config modules, 
 
 ## Install
 
-This workspace-only library is not published. It is consumed internally by `vaelpack-plan`; its optional engine is pinned to `vaeljs-lite-core` 0.0.0-alpha.15.
+This workspace-only library is not published. It is consumed internally by `vaelpack-plan`; its optional engine is pinned to `vaeljs-lite-core` 0.0.0-alpha.18.
 
 ```toml
 [dependencies]

@@ -84,22 +84,25 @@ pub fn load_dotenv(project_dir: &Path, extra_files: &[PathBuf]) -> BTreeMap<Stri
     }
     files.extend(extra_files.iter().cloned());
 
-    let proc_env: BTreeMap<String, String> = neotales_env::vars().into_iter().collect();
+    let proc_env: BTreeMap<String, String> = neotales_env::process::vars_lossy()
+        .iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
     for path in files {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
         let doc = neotales_dotenv::parse(&raw);
-        for (k, v) in doc.to_map() {
+        for (k, v) in doc.iter() {
             let expanded = {
                 let proc_ref = &proc_env;
                 let prev_ref = &combined;
                 let mut expand_opts = neotales_env::ExpandOptions::new().with_get(move |name| {
                     proc_ref.get(name).or_else(|| prev_ref.get(name)).cloned()
                 });
-                expand_opts.expand(v).unwrap_or_else(|_| v.clone())
+                expand_opts.expand(v).unwrap_or_else(|_| v.to_owned())
             };
-            combined.insert(k.clone(), expanded);
+            combined.insert(k.to_owned(), expanded);
         }
     }
     combined
@@ -115,8 +118,8 @@ pub fn build_context(path: &Path, opts: &LoadOptions) -> ConfigContext {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let dotenv = load_dotenv(&project_dir_path, &opts.env_files);
     let mut env: BTreeMap<String, String> = dotenv.clone();
-    for (k, v) in neotales_env::vars() {
-        env.insert(k, v);
+    for (k, v) in &neotales_env::process::vars_lossy() {
+        env.insert(k.to_owned(), v.to_owned());
     }
     let git = detect_git_context(&project_dir_path);
     ConfigContext {

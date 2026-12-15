@@ -93,10 +93,8 @@ pub fn render(source: &str, ctx: &TemplateContext) -> Result<String, Error> {
     let template = Template::parse(source)
         .map_err(|e| Error::Invalid(format!("invalid template: {e}")))?
         .with_funcs(funcs);
-    let options = RenderOptions {
-        missing_value: MissingValueBehavior::Null,
-        ..RenderOptions::default()
-    };
+    let mut options = RenderOptions::default();
+    options.missing_value = MissingValueBehavior::Null;
     template
         .render_typed_with_options(&ctx.to_map(), options)
         .map_err(|e| Error::Invalid(format!("template render failed: {e}")))
@@ -125,9 +123,9 @@ fn tm_to_sp(value: &TmValue) -> SpValue {
     match value {
         TmValue::String(s) => SpValue::String(s.clone()),
         TmValue::Bool(b) => SpValue::Bool(*b),
-        TmValue::Number(n) => SpValue::Number(*n),
+        TmValue::Int(n) => SpValue::Int(*n),
+        TmValue::Uint(n) => SpValue::Uint(*n),
         TmValue::Float(f) => SpValue::Float(*f),
-        TmValue::Null => SpValue::Null,
         TmValue::List(items) => SpValue::List(items.iter().map(tm_to_sp).collect()),
         TmValue::Map(map) => {
             SpValue::Map(map.iter().map(|(k, v)| (k.clone(), tm_to_sp(v))).collect())
@@ -143,6 +141,7 @@ fn tm_to_sp(value: &TmValue) -> SpValue {
             helper: helper.clone(),
             receiver: Box::new(tm_to_sp(receiver)),
         },
+        _ => SpValue::Null,
     }
 }
 
@@ -150,9 +149,9 @@ fn sp_to_tm(value: &SpValue) -> TmValue {
     match value {
         SpValue::String(s) => TmValue::String(s.clone()),
         SpValue::Bool(b) => TmValue::Bool(*b),
-        SpValue::Number(n) => TmValue::Number(*n),
+        SpValue::Int(n) => TmValue::Int(*n),
+        SpValue::Uint(n) => TmValue::Uint(*n),
         SpValue::Float(f) => TmValue::Float(*f),
-        SpValue::Null => TmValue::Null,
         SpValue::List(items) => TmValue::List(items.iter().map(sp_to_tm).collect()),
         SpValue::Map(map) => {
             TmValue::Map(map.iter().map(|(k, v)| (k.clone(), sp_to_tm(v))).collect())
@@ -168,6 +167,7 @@ fn sp_to_tm(value: &SpValue) -> TmValue {
             helper: helper.clone(),
             receiver: Box::new(sp_to_tm(receiver)),
         },
+        _ => TmValue::Null,
     }
 }
 

@@ -11,7 +11,7 @@ configuration alongside TOML and YAML.
 - [x] Existing archives (`tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip`), installers (`install.sh`, `install.ps1`, `remote-sh`), packages (`deb`, `rpm`, `pacman`, `winget`, `scoop`, `brew`, `npm`, `nuget`, `cargo-binstall`), checksums, GPG signing, GitHub dry-run, SPDX SBOM, TUI, and optional GUI feature
 
 ### M2 — VaelJS (`vaeljs-lite-core`) First-Class `vpack.ts` / `vpack.js`
-- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.15`)
+- [x] Replaced raw `rquickjs` with `vaeljs-lite-core` (`=0.0.0-alpha.18`)
 - [x] First-class `vpack.ts`, `vpack.mts`, `vpack.js`, `vpack.mjs` evaluation with `defineConfig`, async config factories `(ctx) => config`, relative TS/JS imports, and `vael:*` builtins
 - [x] Lifecycle hooks (`amendPlan`, `beforeBuild`, `afterBuild`, `beforePackage`, `afterPackage`)
 - [x] Idiomatic camelCase + plural TS/JS schema normalization alongside TOML/YAML schema 1
