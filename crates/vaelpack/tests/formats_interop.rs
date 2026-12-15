@@ -590,9 +590,10 @@ fn multi_format_release_layouts_and_real_rpm_tools() {
     // demo/win are the matrix artifacts for the linux/x86_64 target. The
     // native duplicates back the formats that do not support matrix
     // packages (msi/choco/msix/flatpak), which reject matrix artifacts.
-    fs::write(
-        root.join("vpack.ts"),
-        r#"
+    // vaelpack intentionally rejects packaging Unix npm executables on
+    // Windows, so the npm package entry is only generated on Unix hosts;
+    // every other format below runs on all OSes.
+    let mut config = r#"
 export default defineConfig({
   project: { name: "demo", version: "1.0.0", license: "MIT" },
   targets: [{ os: "linux", arch: "x86_64" }],
@@ -615,14 +616,22 @@ export default defineConfig({
     { format: "flatpak", artifacts: ["demo-native"], flatpak: { appId: "org.neotales.Demo", runtime: "org.freedesktop.Platform", runtimeVersion: "24.08", sdk: "org.freedesktop.Sdk", command: "demo", summary: "Demo CLI" } },
     { format: "ports", artifacts: [], ports: { category: "devel", maintainer: "ports@example.org", comment: "Demo CLI tool", description: "Demo CLI packaged with Vaelpack", masterSites: "https://example.org/releases/", license: "MIT", bin: ["demo"] } },
     { format: "cargo-binstall", artifacts: ["demo"], cargoBinstall: { bin: "demo" } },
-    { format: "npm", artifacts: ["demo"], npm: { platforms: { "linux-amd64": { os: "linux", cpu: "x64" } }, os: "linux", cpu: "x64", bin: "demo" } },
-  ],
+"#
+    .to_owned();
+    if cfg!(unix) {
+        config.push_str(
+            r#"{ format: "npm", artifacts: ["demo"], npm: { platforms: { "linux-amd64": { os: "linux", cpu: "x64" } }, os: "linux", cpu: "x64", bin: "demo" } },
+"#,
+        );
+    }
+    config.push_str(
+        r#"  ],
   checksums: { algorithms: ["sha256"] },
   sbom: { formats: ["spdx", "cyclonedx"], author: "Neotales" },
 });
-"#
-    )
-    .unwrap();
+"#,
+    );
+    fs::write(root.join("vpack.ts"), config).unwrap();
 
     let out = run_vpack(root, &["package"]);
     assert!(
@@ -793,7 +802,7 @@ export default defineConfig({
     assert!(winget.contains("Neotales.Demo"), "{winget}");
     assert!(winget.contains(&sha), "{winget}");
 
-    // cargo-binstall + npm tarballs
+    // cargo-binstall tarball
     let binstall = gz_tar_entries(&binstall_tarball(&dist));
     assert!(
         binstall
@@ -802,14 +811,17 @@ export default defineConfig({
         "binstall entries: {:?}",
         binstall.keys().collect::<Vec<_>>()
     );
-    let npm = gz_tar_entries(&npm_tarball(&dist));
-    let pkg_json = npm
-        .iter()
-        .find(|(k, _)| k.ends_with("package.json"))
-        .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
-        .expect("npm package.json");
-    assert!(pkg_json.contains("\"demo\""), "{pkg_json}");
-    assert!(npm.values().any(|v| v == payload), "npm payload missing");
+    // npm .tgz is only produced on Unix (see config above).
+    if cfg!(unix) {
+        let npm = gz_tar_entries(&npm_tarball(&dist));
+        let pkg_json = npm
+            .iter()
+            .find(|(k, _)| k.ends_with("package.json"))
+            .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            .expect("npm package.json");
+        assert!(pkg_json.contains("\"demo\""), "{pkg_json}");
+        assert!(npm.values().any(|v| v == payload), "npm payload missing");
+    }
 
     // Deterministic CycloneDX serialNumber across a re-run
     let cdx_path = list_dist(".cdx.json");

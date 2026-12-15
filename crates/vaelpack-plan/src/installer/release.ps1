@@ -89,15 +89,31 @@ function Read-ZipPayload([string]$Archive, [string]$Stage, [string]$ExpectedBin)
     } finally { $Zip.Dispose() }
 }
 
-function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
-    $Tar = Get-Command tar -CommandType Application | Select-Object -First 1
-    $Archive = [IO.Path]::Combine($Stage, 'archive')
-    $Names = @(& $Tar.Source -tPf $Archive)
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot list archive' }
-    $Types = @(& $Tar.Source -tvPf $Archive)
-    if ($LASTEXITCODE -ne 0 -or $Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
-        throw 'Invalid archive listings'
+function Get-TarPath {
+    if ($OnWindows -and $env:SystemRoot) {
+        $SystemTar = [IO.Path]::Combine($env:SystemRoot, 'System32\tar.exe')
+        if ([IO.File]::Exists($SystemTar)) { return $SystemTar }
     }
+    $Cmd = Get-Command tar -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($Cmd) { return $Cmd.Source }
+    return $null
+}
+
+function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
+    $TarPath = Get-TarPath
+    if (!$TarPath) { throw 'tar is required to extract tar.gz archives' }
+    # Use a bare filename with $Stage as working directory so even a
+    # non-System32 GNU tar on Windows never sees a 'C:\' drive prefix
+    # (MSYS2/Git tar treats 'C:' as a remote host).
+    Push-Location -LiteralPath $Stage
+    try {
+        $Names = @(& $TarPath -tPf archive)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot list archive' }
+        $Types = @(& $TarPath -tvPf archive)
+        if ($LASTEXITCODE -ne 0 -or $Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
+            throw 'Invalid archive listings'
+        }
+    } finally { Pop-Location }
     $Member = $null
     for ($I = 0; $I -lt $Names.Count; $I++) {
         $Name = $Names[$I]
@@ -112,7 +128,7 @@ function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
     }
     if (!$Member) { throw 'Executable not found in archive' }
     # PowerShell 5.1 redirects native stdout as text. Stream bytes with .NET instead.
-    $Info = [Diagnostics.ProcessStartInfo]::new($Tar.Source, "-xOPf archive -- $Member")
+    $Info = [Diagnostics.ProcessStartInfo]::new($TarPath, "-xOPf archive -- $Member")
     $Info.WorkingDirectory = $Stage
     $Info.UseShellExecute = $false
     $Info.RedirectStandardOutput = $true
@@ -189,9 +205,8 @@ function Test-Installer {
     $Stage = New-InstallerStage
     try {
         Test-ZipArchives $Stage
-        if (!(Get-Command tar -CommandType Application -ErrorAction SilentlyContinue)) {
-            throw 'tar is required for tar.gz archive self-test'
-        }
+        $Tar = Get-TarPath
+        if (!$Tar) { throw 'tar is required for tar.gz archive self-test' }
         Test-TarArchive $Stage $TestTarGood ''
         Test-TarArchive $Stage $TestTarTraversal 'Unsafe archive path (possible traversal)'
         Test-TarArchive $Stage $TestTarAbsolute 'Unsafe archive path (possible traversal)'
