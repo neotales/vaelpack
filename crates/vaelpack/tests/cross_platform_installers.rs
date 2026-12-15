@@ -1,0 +1,720 @@
+//! Execution coverage for generated local and checksummed release installers.
+
+use std::{
+    fs,
+    path::Path,
+    process::{Command, Output},
+};
+
+const LOCAL_SH: &str = "dist/install.sh";
+const LOCAL_PS: &str = "dist/install.ps1";
+const REMOTE_SH: &str = "dist/my-app-1.2.3-install.sh";
+const REMOTE_PS: &str = "dist/my-app-1.2.3-install.ps1";
+const CONFIG: &str = r"
+schema = 1
+[project]
+name = 'my-app'
+version = '1.2.3'
+[[artifact]]
+id = 'app'
+path = 'my-app'
+[[artifact]]
+id = 'win'
+path = 'my-app.exe'
+[[package]]
+format = 'install.sh'
+artifacts = ['app']
+[[package]]
+format = 'install.ps1'
+artifacts = ['app']
+[[package]]
+format = 'tar.gz'
+name_template = 'my-app-1.2.3-linux-amd64-glibc'
+artifacts = ['app']
+[[package]]
+format = 'zip'
+name_template = 'my-app-1.2.3-windows-amd64'
+artifacts = ['win']
+[[package]]
+format = 'remote-sh'
+artifacts = []
+[package.remote_installer]
+base_url = 'https://example.org/download'
+version = 'latest'
+targets = ['linux-amd64-glibc', 'linux-arm64-glibc', 'macos-arm64', 'windows-amd64']
+[[package]]
+format = 'remote-ps1'
+artifacts = []
+[package.remote_installer]
+base_url = 'https://example.org/download'
+[[package]]
+format = 'remote-ps1'
+name_template = 'pinned.ps1'
+artifacts = []
+[package.remote_installer]
+url = 'https://example.org/raw'
+sha256 = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+name = 'my-app'
+[checksum]
+algorithms = ['sha256']
+name_template = 'SHA256SUMS.txt'
+";
+const PAYLOAD: &[u8] = b"#!/bin/sh\n: > \"$MARKER\"\n";
+const DEFAULT_ENV: &[&str] = &[
+    "ARCH",
+    "XDG_BIN_HOME",
+    "MY_APP_ARCH",
+    "MY_APP_BASE_URL",
+    "MY_APP_BIN_NAME",
+    "MY_APP_INSTALL_DIR",
+    "MY_APP_LIBC",
+    "MY_APP_OS",
+    "MY_APP_SYSTEM_BIN_DIR",
+    "MY_APP_VERSION",
+];
+
+fn package(root: &Path, config: &str) -> Output {
+    fs::write(root.join("vpack.toml"), config).unwrap();
+    fs::write(root.join("my-app"), PAYLOAD).unwrap();
+    fs::write(root.join("my-app.exe"), PAYLOAD).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_vpack"))
+        .current_dir(root)
+        .arg("package")
+        .output()
+        .unwrap()
+}
+
+fn expect_ok(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn expect_error(output: &Output, message: &str) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{stderr}");
+}
+
+fn fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    expect_ok(package(root.path(), CONFIG));
+    root
+}
+
+fn clean_env(command: &mut Command, root: &Path) {
+    command
+        .current_dir(root)
+        .env("MARKER", root.join("executed"));
+    for name in DEFAULT_ENV {
+        command.env_remove(name);
+    }
+}
+
+fn assert_payload(dir: &Path, filename: &str) {
+    assert_eq!(fs::read(dir.join(filename)).unwrap(), PAYLOAD);
+}
+
+#[test]
+fn installer_outputs_coexist_and_powershell_contains_required_guards() {
+    let root = fixture();
+    let root = root.path();
+    for script in [LOCAL_PS, REMOTE_PS, "dist/pinned.ps1"] {
+        let text = fs::read_to_string(root.join(script)).unwrap();
+        assert!(text.starts_with("#!/usr/bin/env pwsh\n#Requires -Version 5.1\n"));
+        for word in ["XDG_BIN_HOME", "MY_APP", "ReparsePoint", "ProgramFiles"] {
+            assert!(text.contains(word), "{script}: {word}");
+        }
+    }
+    let remote = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
+    for word in [
+        "Get-FileHash",
+        "Unblock-File",
+        "Install-VerifiedPayload",
+        "ZipArchiveEntry",
+        "possible traversal",
+        "$FullPath.StartsWith($Root, $Comparison)",
+        "AllowAutoRedirect = $false",
+        "Tls12",
+    ] {
+        assert!(remote.contains(word), "{word}");
+    }
+    let sums = fs::read_to_string(root.join("dist/SHA256SUMS.txt")).unwrap();
+    for asset in [
+        "my-app-1.2.3-linux-amd64-glibc.tar.gz",
+        "my-app-1.2.3-windows-amd64.zip",
+        "my-app-1.2.3-install.sh",
+        "my-app-1.2.3-install.ps1",
+    ] {
+        assert!(sums.contains(asset));
+    }
+}
+
+#[test]
+fn installer_metadata_and_output_collisions_fail_before_writes() {
+    for config in [
+        CONFIG.replacen("https://example.org/download", "http://example.org", 1),
+        CONFIG.replacen(
+            "https://example.org/download",
+            "https://user@example.org",
+            1,
+        ),
+        CONFIG.replacen(
+            "https://example.org/download",
+            "https://example.org/?token=x",
+            1,
+        ),
+        CONFIG.replacen("https://example.org/download", "https://example.org/#x", 1),
+        CONFIG.replacen(
+            "version = 'latest'",
+            "archive_template = '../{name}.{ext}'",
+            1,
+        ),
+        CONFIG.replacen("version = 'latest'", "env_prefix = 'lower-case'", 1),
+        CONFIG.replacen(
+            "format = 'remote-sh'",
+            "format = 'remote-sh'\nname_template = 'install.sh'",
+            1,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let result = package(root.path(), &config);
+        assert!(!result.status.success());
+        assert!(!root.path().join("dist").exists());
+    }
+}
+
+fn powershells() -> Vec<&'static str> {
+    let interpreters: Vec<_> = ["pwsh", "powershell"]
+        .into_iter()
+        .filter(|name| {
+            Command::new(name)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$PSVersionTable.PSVersion",
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success())
+        })
+        .collect();
+    #[cfg(windows)]
+    assert!(
+        !interpreters.is_empty(),
+        "PowerShell is required on Windows"
+    );
+    interpreters
+}
+
+fn ps(root: &Path, interpreter: &str, script: &str) -> Command {
+    let mut command = Command::new(interpreter);
+    command.args(["-NoProfile", "-NonInteractive"]);
+    if cfg!(windows) {
+        command.args(["-ExecutionPolicy", "Bypass"]);
+    }
+    command.arg("-File").arg(root.join(script));
+    clean_env(&mut command, root);
+    command
+}
+
+fn ps_local(root: &Path, interpreter: &str) {
+    let preview = root.join("no-write");
+    for option in ["-Check", "-DryRun"] {
+        let output = expect_ok(
+            ps(root, interpreter, LOCAL_PS)
+                .args([option, "-BinDir"])
+                .arg(&preview)
+                .output()
+                .unwrap(),
+        );
+        assert!(output.contains("no-write"));
+    }
+    assert!(!preview.exists());
+
+    let xdg = root.join("XDG [literal]");
+    let app = root.join("app-bin");
+    let direct = root.join("direct");
+    let prefix = root.join("prefix");
+    let system = root.join("global");
+    for (flag, dir, filename) in [
+        ("xdg", xdg.clone(), "my-app"),
+        ("env", app.clone(), "renamed"),
+        ("-InstallDir", direct, "cli-name"),
+        ("-Prefix", prefix.join("bin"), "my-app"),
+        ("-Global", system.clone(), "my-app"),
+    ] {
+        let mut command = ps(root, interpreter, LOCAL_PS);
+        command.env("XDG_BIN_HOME", &xdg);
+        if flag != "xdg" {
+            command.env("MY_APP_INSTALL_DIR", &app);
+        }
+        match flag {
+            "env" => {
+                command.env("MY_APP_BIN_NAME", filename);
+            }
+            "-InstallDir" => {
+                command
+                    .args([flag])
+                    .arg(&dir)
+                    .arg("-Prefix")
+                    .arg(&prefix)
+                    .args(["-System", "-BinName", filename]);
+            }
+            "-Prefix" => {
+                command.arg(flag).arg(&prefix).arg("-System");
+            }
+            "-Global" => {
+                command.arg(flag).env("MY_APP_SYSTEM_BIN_DIR", &system);
+            }
+            _ => {}
+        }
+        expect_ok(command.output().unwrap());
+        assert_payload(&dir, filename);
+    }
+    // Preserve replacement behaviour for a previously installed local binary.
+    expect_ok(
+        ps(root, interpreter, LOCAL_PS)
+            .arg("-Prefix")
+            .arg(&prefix)
+            .output()
+            .unwrap(),
+    );
+
+    if cfg!(windows) {
+        let local = root.join("LocalAppData");
+        expect_ok(
+            ps(root, interpreter, LOCAL_PS)
+                .env("LOCALAPPDATA", &local)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&local.join("Programs").join("bin"), "my-app");
+    } else {
+        let home = root.join("home");
+        expect_ok(
+            ps(root, interpreter, LOCAL_PS)
+                .env("HOME", &home)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&home.join(".local/bin"), "my-app");
+    }
+
+    #[cfg(unix)]
+    ps_local_rejects_symlinks(root, interpreter, &xdg);
+}
+
+#[cfg(unix)]
+fn ps_local_rejects_symlinks(root: &Path, interpreter: &str, xdg: &Path) {
+    use std::os::unix::fs::symlink;
+
+    let link = root.join("ps-link");
+    symlink(xdg, &link).unwrap();
+    expect_error(
+        &ps(root, interpreter, LOCAL_PS)
+            .arg("-InstallDir")
+            .arg(&link)
+            .output()
+            .unwrap(),
+        "reparse point",
+    );
+    symlink(root.join("missing"), xdg.join("dangling")).unwrap();
+    expect_error(
+        &ps(root, interpreter, LOCAL_PS)
+            .env("XDG_BIN_HOME", xdg)
+            .args(["-BinName", "dangling"])
+            .output()
+            .unwrap(),
+        "reparse point",
+    );
+}
+
+#[test]
+fn powershell_local_and_release_installers() {
+    let interpreters = powershells();
+    if interpreters.is_empty() {
+        eprintln!("PowerShell execution skipped: neither pwsh nor powershell is on PATH");
+    }
+    for interpreter in interpreters {
+        ps_execution(interpreter);
+    }
+}
+
+fn ps_execution(interpreter: &str) {
+    let root = fixture();
+    let root = root.path();
+    ps_local(root, interpreter);
+
+    let dest = root.join("remote-xdg");
+    let checked = expect_ok(
+        ps(root, interpreter, REMOTE_PS)
+            .args(["-Check", "-Os", "windows", "-Version", "v2.3.4"])
+            .env("XDG_BIN_HOME", &dest)
+            .env("ARCH", "x64")
+            .env("MY_APP_ARCH", "arm64")
+            .env("MY_APP_VERSION", "0.0.0")
+            .output()
+            .unwrap(),
+    );
+    assert!(checked.contains("/v2.3.4/my-app-2.3.4-windows-amd64.zip"));
+    assert!(checked.contains("remote-xdg"));
+    assert!(checked.contains("my-app.exe"));
+    assert!(!dest.exists());
+    let checked = expect_ok(
+        ps(root, interpreter, REMOTE_PS)
+            .args([
+                "-DryRun", "-Os", "linux", "-Arch", "aarch64", "-Libc", "musl", "-System",
+            ])
+            .env("ARCH", "x64")
+            .env("MY_APP_SYSTEM_BIN_DIR", root.join("remote-system"))
+            .output()
+            .unwrap(),
+    );
+    assert!(checked.contains("linux-arm64-musl.tar.gz"));
+    assert!(checked.contains("remote-system"));
+    expect_error(
+        &ps(root, interpreter, REMOTE_PS)
+            .args(["-BaseUrl", "http://example.org", "-Check"])
+            .output()
+            .unwrap(),
+        "Invalid HTTPS base URL",
+    );
+    let report = expect_ok(
+        ps(root, interpreter, REMOTE_PS)
+            .arg("-SelfTest")
+            .output()
+            .unwrap(),
+    );
+    assert!(report.contains("Self-test passed"));
+    let pinned = expect_ok(
+        ps(root, interpreter, "dist/pinned.ps1")
+            .args(["-Check", "-Prefix"])
+            .arg(root.join("pinned-prefix"))
+            .output()
+            .unwrap(),
+    );
+    assert!(pinned.contains("https://example.org/raw"));
+    assert!(pinned.contains("pinned-prefix"));
+    assert!(!root.join("executed").exists());
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    const ARCHIVE: &str = "my-app-1.2.3-linux-amd64-glibc.tar.gz";
+
+    fn bash(root: &Path, script: &str) -> Command {
+        let mut command = Command::new("bash");
+        command.arg(root.join(script));
+        clean_env(&mut command, root);
+        command.env("HOME", root.join("home"));
+        command
+    }
+
+    #[test]
+    fn bash_local_destinations_and_symlinks() {
+        let root = fixture();
+        let root = root.path();
+        let lower = root.join("xdg");
+        let higher = root.join("app");
+        let system = root.join("system");
+        let prefix = root.join("prefix\n");
+        for (args, env, dir, name) in [
+            (&[][..], &[][..], root.join("home/.local/bin"), "my-app"),
+            (
+                &[][..],
+                &[("XDG_BIN_HOME", &lower)][..],
+                lower.clone(),
+                "my-app",
+            ),
+            (
+                &[][..],
+                &[("XDG_BIN_HOME", &lower), ("MY_APP_INSTALL_DIR", &higher)][..],
+                higher.clone(),
+                "my-app",
+            ),
+            (
+                &["--system"][..],
+                &[
+                    ("MY_APP_INSTALL_DIR", &higher),
+                    ("MY_APP_SYSTEM_BIN_DIR", &system),
+                ][..],
+                system.clone(),
+                "my-app",
+            ),
+        ] {
+            expect_ok(
+                bash(root, LOCAL_SH)
+                    .args(args)
+                    .envs(env.iter().copied())
+                    .output()
+                    .unwrap(),
+            );
+            assert_payload(&dir, name);
+        }
+        expect_ok(
+            bash(root, LOCAL_SH)
+                .args(["--system", "--prefix"])
+                .arg(&prefix)
+                .env("MY_APP_SYSTEM_BIN_DIR", &system)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&prefix.join("bin"), "my-app");
+        let direct = root.join("direct");
+        expect_ok(
+            bash(root, LOCAL_SH)
+                .args(["--install-dir"])
+                .arg(&direct)
+                .arg("--prefix")
+                .arg(&prefix)
+                .args(["--bin-name", "literal"])
+                .env("MY_APP_BIN_NAME", "ignored")
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&direct, "literal");
+        let preview = root.join("no-write");
+        let preserved = root.join("user-directory");
+        fs::create_dir(&preserved).unwrap();
+        for flag in ["--check", "--dry-run"] {
+            let print = expect_ok(
+                bash(root, LOCAL_SH)
+                    .args([flag, "--bin-dir"])
+                    .arg(&preview)
+                    .env("install_stage", &preserved)
+                    .env("download_stage", &preserved)
+                    .output()
+                    .unwrap(),
+            );
+            assert!(print.contains("no-write"));
+        }
+        assert!(!preview.exists());
+        assert!(preserved.is_dir());
+        let link = root.join("link");
+        symlink(&direct, &link).unwrap();
+        expect_error(
+            &bash(root, LOCAL_SH)
+                .arg("--install-dir")
+                .arg(link.join("."))
+                .output()
+                .unwrap(),
+            "symlink",
+        );
+        symlink(root.join("missing"), direct.join("my-app")).unwrap();
+        expect_error(
+            &bash(root, LOCAL_SH)
+                .arg("--install-dir")
+                .arg(&direct)
+                .output()
+                .unwrap(),
+            "symlink",
+        );
+        assert!(!root.join("missing").exists());
+        assert!(!root.join("executed").exists());
+    }
+
+    fn mock_curl(root: &Path) {
+        let path = root.join("curl");
+        fs::write(
+            &path,
+            r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" = -q ]] || exit 10
+seen=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --proto|--proto-redir) [[ "$2" = '=https' ]] || exit 11; seen=$((seen + 1)); shift ;;
+        --output) out=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+[[ "$seen" = 2 ]] || exit 12
+printf '%s\n' "$url" >> "$MOCK/calls"
+cp -- "$MOCK/${url#https://example.org/download/}" "$out"
+printf 200
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn remote(root: &Path) -> Command {
+        let mut cmd = bash(root, REMOTE_SH);
+        let path = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(root.to_owned()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        cmd.env("PATH", path)
+            .env("MOCK", root)
+            .env("MY_APP_OS", "linux")
+            .env("ARCH", "x64")
+            .env("MY_APP_ARCH", "aarch64");
+        cmd
+    }
+
+    fn manifest(root: &Path, assets: &[&str]) {
+        let sums: String = assets
+            .iter()
+            .map(|name| {
+                let hash = vaelpack_checksum::hash("sha256", &root.join(name)).unwrap();
+                format!("{hash}  {name}\n")
+            })
+            .collect::<Vec<_>>()
+            .concat();
+        fs::write(root.join("SHA256SUMS.txt"), sums).unwrap();
+    }
+
+    #[test]
+    fn bash_release_install_preview_latest_and_force() {
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        let install = root.join("xdg");
+        let checked = expect_ok(
+            remote(root)
+                .args(["--check"])
+                .env("XDG_BIN_HOME", &install)
+                .output()
+                .unwrap(),
+        );
+        assert!(checked.contains("latest unresolved"));
+        assert!(checked.contains("linux-amd64-glibc"));
+        let checked = expect_ok(
+            remote(root)
+                .args(["--dry-run", "--version", "v1.2.3"])
+                .env_remove("ARCH")
+                .env("MY_APP_VERSION", "latest")
+                .output()
+                .unwrap(),
+        );
+        assert!(checked.contains("/v1.2.3/my-app-1.2.3-linux-arm64-glibc.tar.gz"));
+        let checked = expect_ok(
+            remote(root)
+                .args(["--check", "--system", "--os", "macos"])
+                .env("ARCH", "aarch64")
+                .env("MY_APP_VERSION", "v2.3.4")
+                .env("MY_APP_SYSTEM_BIN_DIR", root.join("system"))
+                .output()
+                .unwrap(),
+        );
+        assert!(checked.contains("/v2.3.4/my-app-2.3.4-macos-arm64.tar.gz"));
+        assert!(checked.contains("system"));
+        assert!(
+            expect_ok(remote(root).arg("--self-test").output().unwrap())
+                .contains("Self-test passed")
+        );
+        assert!(!install.exists());
+        assert!(!root.join("calls").exists());
+
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        fs::write(root.join("latest.txt"), "v1.2.3\r\n").unwrap();
+        fs::copy(root.join("dist").join(ARCHIVE), release.join(ARCHIVE)).unwrap();
+        manifest(&release, &[ARCHIVE]);
+        expect_ok(remote(root).env("XDG_BIN_HOME", &install).output().unwrap());
+        assert_payload(&install, "my-app");
+        fs::write(install.join("my-app"), b"original").unwrap();
+        expect_error(
+            &remote(root).env("XDG_BIN_HOME", &install).output().unwrap(),
+            "destination exists",
+        );
+        expect_ok(
+            remote(root)
+                .args(["--version", "v1.2.3", "--force", "--install-dir"])
+                .arg(&install)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&install, "my-app");
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(calls.matches("/latest.txt").count(), 1);
+        assert_eq!(calls.matches(ARCHIVE).count(), 2);
+        assert!(!root.join("executed").exists());
+    }
+
+    fn invalid_tar(archive: &Path, entry: &str, kind: tar::EntryType) {
+        let file = fs::File::create(archive).unwrap();
+        let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(gzip);
+        let mut header = tar::Header::new_gnu();
+        header.as_mut_bytes()[..entry.len()].copy_from_slice(entry.as_bytes());
+        header.set_mode(0o755);
+        header.set_entry_type(kind);
+        if kind.is_symlink() || kind.is_hard_link() {
+            header.set_link_name("my-app").unwrap();
+        }
+        header.set_size(0);
+        header.set_cksum();
+        tar.append(&header, &[][..]).unwrap();
+        let mut valid = tar::Header::new_gnu();
+        valid.set_mode(0o755);
+        valid.set_size(u64::try_from(PAYLOAD.len()).unwrap());
+        tar.append_data(&mut valid, "my-app", PAYLOAD).unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn bash_release_rejects_bad_integrity_paths_and_symlinks() {
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        let archive = release.join(ARCHIVE);
+        fs::copy(root.join("dist").join(ARCHIVE), &archive).unwrap();
+        manifest(&release, &[ARCHIVE]);
+        fs::write(&archive, "tampered").unwrap();
+        let output = root.join("no-write");
+        let staged = root.join("temp");
+        fs::create_dir(&staged).unwrap();
+        let run = || {
+            let mut cmd = remote(root);
+            cmd.arg("--install-dir")
+                .arg(&output)
+                .env("MY_APP_VERSION", "v1.2.3")
+                .env("TMPDIR", &staged);
+            cmd
+        };
+        expect_error(
+            &run()
+                .args(["--base-url", "http://example.org"])
+                .output()
+                .unwrap(),
+            "invalid HTTPS",
+        );
+        assert!(!root.join("calls").exists());
+        expect_error(&run().output().unwrap(), "SHA-256 mismatch");
+        fs::write(release.join("SHA256SUMS.txt"), "invalid manifest\n").unwrap();
+        expect_error(&run().output().unwrap(), "digest not found");
+        for (entry, kind, message) in [
+            ("../escape", tar::EntryType::Regular, "traversal"),
+            ("/etc/evil", tar::EntryType::Regular, "traversal"),
+            ("C:/drive", tar::EntryType::Regular, "traversal"),
+            ("back\\slash", tar::EntryType::Regular, "traversal"),
+            ("sym", tar::EntryType::Symlink, "link"),
+            ("hard", tar::EntryType::Link, "link"),
+        ] {
+            invalid_tar(&archive, entry, kind);
+            manifest(&release, &[ARCHIVE]);
+            expect_error(&run().output().unwrap(), message);
+        }
+        assert!(!output.exists());
+        assert!(!root.join("escape").exists());
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
+        let protected = root.join("protected");
+        fs::create_dir(&protected).unwrap();
+        symlink(&protected, &output).unwrap();
+        expect_error(&run().output().unwrap(), "symlink");
+        assert_eq!(fs::read_dir(protected).unwrap().count(), 0);
+    }
+}

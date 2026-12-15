@@ -1,14 +1,15 @@
-use crate::{Error, Plan, RemoteInstallerMetadata, io, scoop};
+use crate::{
+    Error, Package, Plan, RemoteInstallerMetadata, io, release_installer, remote_ps1, scoop,
+};
 use std::{fs, path::Path};
 
 pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
     for package in &plan.packages {
-        if package.format == "remote-ps1" {
-            continue;
-        }
-        if package.format != "remote-sh" {
+        if !matches!(package.format.as_str(), "remote-sh" | "remote-ps1") {
             if package.remote_installer.is_some() {
-                return Err("remote installer metadata requires remote-sh format".into());
+                return Err(
+                    "remote installer metadata requires remote-sh or remote-ps1 format".into(),
+                );
             }
             continue;
         }
@@ -16,6 +17,19 @@ pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
             .remote_installer
             .as_ref()
             .ok_or("remote installer requires metadata")?;
+        if release_installer::is_release(package) {
+            if !package.artifacts.is_empty() || package.target.is_some() {
+                return Err(
+                    "release installers select targets at runtime and take no artifacts".into(),
+                );
+            }
+            release_installer::Release::new(&plan.project, m)?;
+            continue;
+        }
+        if package.format == "remote-ps1" {
+            remote_ps1::validate(m, &plan.project.name)?;
+            continue;
+        }
         if plan.packages.len() != 1
             || !plan.artifacts.is_empty()
             || plan.targets != crate::host_targets()
@@ -51,7 +65,21 @@ pub(crate) fn validate_packages(plan: &Plan) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn write(output: &Path, m: &RemoteInstallerMetadata) -> Result<(), Error> {
+pub(crate) fn write(output: &Path, plan: &Plan, package: &Package) -> Result<(), Error> {
+    let meta = package
+        .remote_installer
+        .as_ref()
+        .ok_or("remote installer requires metadata")?;
+    if release_installer::is_release(package) {
+        release_installer::Release::new(&plan.project, meta)?.write(output, &package.format)
+    } else if package.format == "remote-ps1" {
+        remote_ps1::write_pinned(output, meta, &plan.project.name)
+    } else {
+        write_pinned_bash(output, meta)
+    }
+}
+
+fn write_pinned_bash(output: &Path, m: &RemoteInstallerMetadata) -> Result<(), Error> {
     let digest = m.sha256.to_ascii_lowercase();
     let script = format!(
         r#"#!/usr/bin/env bash

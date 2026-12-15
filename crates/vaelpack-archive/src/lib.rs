@@ -1,6 +1,7 @@
 //! Archive and offline installer generation.
 /// Debian binary package generation.
 pub mod deb;
+pub mod installer;
 /// RPM binary package generation.
 pub mod rpm;
 use std::{
@@ -87,6 +88,8 @@ pub struct ArchiveOptions {
     pub wrap_in_directory: Option<String>,
     /// Extra files bundled into the archive as `(source_path, archive_relative_dest)`.
     pub extra_files: Vec<(PathBuf, String)>,
+    /// Project name used for environment overrides in local installers.
+    pub installer_project: Option<String>,
 }
 
 fn archive_entry_name(prefix: Option<&str>, rel: &str) -> String {
@@ -256,15 +259,7 @@ pub fn write_with_options(
             {
                 return Err(invalid(format, "unsafe artifact filename"));
             }
-            let text = if format == "install.sh" {
-                format!(
-                    "#!/usr/bin/env bash\nset -eu\n[ \"$#\" -eq 1 ] || {{ echo 'usage: install.sh PREFIX' >&2; exit 1; }}\ncase \"$0\" in\n  */*) script_dir=${{0%/*}}; [ -n \"$script_dir\" ] || script_dir=/ ;;\n  *) script_dir=. ;;\nesac\nmkdir -p -- \"$1/bin\"\ninstall -m 755 -- \"$script_dir/{filename}\" \"$1/bin/{filename}\"\n"
-                )
-            } else {
-                format!(
-                    "param([Parameter(Mandatory=$true)][string]$Prefix)\n$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Directory -Force -Path (Join-Path $Prefix 'bin') | Out-Null\nCopy-Item -LiteralPath (Join-Path $PSScriptRoot '{filename}') -Destination (Join-Path $Prefix 'bin/{filename}') -Force\n"
-                )
-            };
+            let text = installer::local(format, filename, opts.installer_project.as_deref());
             File::create(output)
                 .and_then(|mut file| file.write_all(text.as_bytes()))
                 .map_err(|e| io("cannot write installer", output, e))?;

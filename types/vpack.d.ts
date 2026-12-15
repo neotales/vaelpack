@@ -430,9 +430,30 @@ export interface CargoBinstallMetadata {
 }
 
 export interface RemoteInstallerMetadata {
-  url: string;
-  sha256: string;
-  name: string;
+  /** Pinned executable HTTPS URL (omit in release mode). */
+  url?: string;
+  /** Pinned executable's SHA-256 digest (omit in release mode). */
+  sha256?: string;
+  /** Archive name stem in release mode; installed filename in pinned mode. */
+  name?: string;
+  /** HTTPS release root, with assets under v<VERSION>/. */
+  baseUrl?: string;
+  /** Defaults to project.version; "latest" uses latestFile at the release root. */
+  version?: string;
+  /** Defaults to "latest.txt". */
+  latestFile?: string;
+  /** Defaults to "SHA256SUMS.txt" in the version directory. */
+  checksumsFile?: string;
+  /** Defaults to "{name}-{version}-{os}-{arch}{libc_suffix}.{ext}". */
+  archiveTemplate?: string;
+  /** Executable filename. Defaults to name or project.name (adding .exe for Windows if absent). */
+  binName?: string;
+  /** Uppercase ASCII environment namespace. Defaults to the sanitized project name. */
+  envPrefix?: string;
+  /** Defaults to "glibc". Use "" for no Linux libc suffix. */
+  linuxLibc?: "glibc" | "musl" | "";
+  /** Supported release triples, e.g. ["linux-amd64-glibc", "windows-amd64"]. */
+  targets?: string[];
 }
 
 export interface MacosPkgMetadata {

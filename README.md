@@ -142,6 +142,20 @@ Run `vpack formats` to inspect all recognized formats.
 - **macOS & BSD**: `brew` (Homebrew Formula + Homebrew Cask), `ports` (FreeBSD Ports `Makefile`, `distinfo`, `pkg-descr`, `pkg-plist`), plus pure-Rust macOS Mach-O universal (`FAT_MAGIC`) binary assembly
 - **Language Ecosystems & Archives**: `npm` (`.tgz`, single + matrix), `nuget` (`.NET` tool `.nupkg`), `cargo-binstall`, `tar`, `tar.gz`, `tar.xz`, `tar.zst`, `zip`, `binary`
 
+### Cross-platform installers
+
+`install.sh` and `install.ps1` copy a binary shipped beside the script. Release-mode `remote-sh`
+and `remote-ps1` download a matching archive and verify it against the version's SHA-256 manifest
+before extracting. See [the complete example](examples/cross-platform-installers/vpack.ts).
+Release assets live under `<base_url>/v<VERSION>/`; `latest.txt`, if used, lives at the base URL.
+On Windows use PowerShell or Git Bash with `bsdtar` (Windows system `tar.exe` also works).
+
+Use `--install-dir` / `-InstallDir` to select the bin directory directly, `--prefix` / `-Prefix`
+to install under a prefix's `bin`, or `--system` / `-System` for the OS-wide directory. Without
+these flags, installers try `<APP>_INSTALL_DIR`, then `XDG_BIN_HOME`, then the platform default.
+Use `--help` / `-Help` for other options, `--check` / `-Check` to preview without downloading,
+and `--self-test` / `-SelfTest` on release installers to verify their offline checks.
+
 ## GoReleaser & GoReleaser Pro Capabilities
 
 - **Templates**: Go `text/template` + deterministic Sprig helpers (`neotales-gotmpl` + `neotales-sprig`)

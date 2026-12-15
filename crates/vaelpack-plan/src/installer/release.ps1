@@ -1,0 +1,260 @@
+
+function Test-AssetName([string]$Name) {
+    $Name -cmatch '\A[a-zA-Z0-9][a-zA-Z0-9._+-]{0,239}\z' -and !$Name.EndsWith('.')
+}
+
+function Get-ReleaseVersion([string]$Value) {
+    if ($Value.StartsWith('v', [StringComparison]::Ordinal)) { $Value = $Value.Substring(1) }
+    if (!(Test-AssetName $Value)) { throw 'Invalid release version' }
+    $Value
+}
+
+function Get-ArchiveName([string]$ResolvedVersion) {
+    $Name = $ArchiveTemplate.Replace('{name}', $ReleaseName).Replace('{version}', $ResolvedVersion).
+        Replace('{os}', $Os).Replace('{arch}', $Arch).Replace('{libc}', $Libc).
+        Replace('{libc_suffix}', $Suffix).Replace('{ext}', $Ext)
+    if (!(Test-AssetName $Name)) { throw 'Invalid archive filename' }
+    $Name
+}
+
+function Get-ManifestDigest([string]$Manifest, [string]$ArchiveName) {
+    $Digest = $null
+    foreach ($Line in [IO.File]::ReadLines($Manifest)) {
+        if ($Line -cmatch '\A([a-fA-F0-9]{64}) [ *](.+)\z' -and $Matches[2] -ceq $ArchiveName) {
+            if ($Digest) { throw 'Duplicate archive digest' }
+            $Digest = $Matches[1]
+        }
+    }
+    if (!$Digest) { throw 'Archive digest not found' }
+    $Digest
+}
+
+function Assert-EntryPath([string]$EntryPath) {
+    $Relative = $EntryPath -creplace '\A(\./)+', ''
+    if ($EntryPath -cne './' -and ($Relative -cnotmatch '\A[a-zA-Z0-9._+-]+(/[a-zA-Z0-9._+-]+)*/?\z' -or
+        $Relative -cmatch '(^|/)\.\.?(/|\z)')) {
+        throw 'Unsafe archive path (possible traversal)'
+    }
+}
+
+function Assert-ZipEntry([IO.Compression.ZipArchiveEntry]$Entry, [string]$Root) {
+    # Unix upper mode bits and DOS reparse flag; only files and directories are allowed.
+    $Kind = ($Entry.ExternalAttributes -shr 16) -band 0xf000
+    if (($Entry.ExternalAttributes -band 0x400) -or $Kind -notin @(0,0x4000,0x8000)) {
+        throw 'ZIP contains a link or special entry'
+    }
+    Assert-EntryPath $Entry.FullName
+    $FullPath = [IO.Path]::GetFullPath([IO.Path]::Combine($Root, $Entry.FullName))
+    $Comparison = [StringComparison]::Ordinal
+    if ($OnWindows) { $Comparison = [StringComparison]::OrdinalIgnoreCase }
+    if (!$FullPath.StartsWith($Root, $Comparison) -or $FullPath.Length -le $Root.Length) {
+        throw 'ZIP entry is not strictly inside staging directory'
+    }
+}
+
+function Save-PayloadStream([IO.Stream]$Stream, [string]$Stage) {
+    $File = [IO.File]::Open([IO.Path]::Combine($Stage, 'payload'), [IO.FileMode]::CreateNew)
+    try {
+        $Buffer = [byte[]]::new(65536)
+        while (($Bytes = $Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+            if ($File.Length + $Bytes -gt 268435456) { throw 'Executable exceeds size limit' }
+            $File.Write($Buffer, 0, $Bytes)
+        }
+        if (!$File.Length) { throw 'Empty archive executable' }
+    } finally { $File.Dispose() }
+}
+
+function Read-ZipPayload([string]$Archive, [string]$Stage, [string]$ExpectedBin) {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Root = $Stage + [IO.Path]::DirectorySeparatorChar
+    $Zip = [IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $Member = $null
+        if ($Zip.Entries.Count -gt 10000) { throw 'Too many ZIP entries' }
+        foreach ($Entry in $Zip.Entries) {
+            Assert-ZipEntry $Entry $Root
+            if (($Entry.FullName -csplit '/')[-1] -ceq $ExpectedBin) {
+                if ($Member) { throw 'Ambiguous archive executable' }
+                $Member = $Entry
+            }
+        }
+        if (!$Member -or $Member.Length -le 0 -or $Member.Length -gt 268435456) {
+            throw 'Missing or invalid ZIP executable'
+        }
+        # Never use an archive-supplied path as a filesystem destination.
+        $Stream = $Member.Open()
+        try { Save-PayloadStream $Stream $Stage }
+        finally { $Stream.Dispose() }
+    } finally { $Zip.Dispose() }
+}
+
+function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
+    $Tar = Get-Command tar -CommandType Application | Select-Object -First 1
+    $Archive = [IO.Path]::Combine($Stage, 'archive')
+    $Names = @(& $Tar.Source -tPf $Archive)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot list archive' }
+    $Types = @(& $Tar.Source -tvPf $Archive)
+    if ($LASTEXITCODE -ne 0 -or $Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
+        throw 'Invalid archive listings'
+    }
+    $Member = $null
+    for ($I = 0; $I -lt $Names.Count; $I++) {
+        $Name = $Names[$I]
+        Assert-EntryPath $Name
+        if ($Types[$I] -cnotmatch '^[d-]' -or $Types[$I] -cmatch ' (link to|->) ') {
+            throw 'Archive contains a link or special entry'
+        }
+        if ($Types[$I].StartsWith('-') -and ($Name -csplit '/')[-1] -ceq $ExpectedBin) {
+            if ($Member) { throw 'Ambiguous archive executable' }
+            $Member = $Name
+        }
+    }
+    if (!$Member) { throw 'Executable not found in archive' }
+    # PowerShell 5.1 redirects native stdout as text. Stream bytes with .NET instead.
+    $Info = [Diagnostics.ProcessStartInfo]::new($Tar.Source, "-xOPf archive -- $Member")
+    $Info.WorkingDirectory = $Stage
+    $Info.UseShellExecute = $false
+    $Info.RedirectStandardOutput = $true
+    $Process = [Diagnostics.Process]::Start($Info)
+    try {
+        Save-PayloadStream $Process.StandardOutput.BaseStream $Stage
+        $Process.WaitForExit()
+        if ($Process.ExitCode -ne 0) { throw 'Cannot extract executable' }
+    } finally {
+        if (!$Process.HasExited) { $Process.Kill(); $Process.WaitForExit() }
+        $Process.Dispose()
+    }
+}
+
+function Test-Installer {
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $Stage = New-DownloadStage
+    try {
+        $Sample = [IO.Path]::Combine($Stage, 'sample')
+        [IO.File]::WriteAllText($Sample, 'hello')
+        $HelloDigest = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+        Assert-Digest $Sample $HelloDigest
+        $Rejected = $false
+        try { Assert-Digest $Sample ('0' * 64) } catch { $Rejected = $_.Exception.Message -eq 'SHA-256 mismatch' }
+        if (!$Rejected) { throw 'Checksum self-test failed' }
+        $Archive = [IO.Path]::Combine($Stage, 'test.zip')
+        $Index = 0
+        foreach ($Name in @('wrapped/test.exe','../escape','/etc/evil','C:/evil','dir\evil','link')) {
+            $Zip = [IO.Compression.ZipFile]::Open($Archive, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                $Entry = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $Sample, $Name)
+                if ($Name -eq 'link') { $Entry.ExternalAttributes = -1610612736 } # Unix symlink mode
+            } finally { $Zip.Dispose() }
+            if ($Index -eq 0) {
+                Read-ZipPayload $Archive $Stage 'test.exe'
+                Assert-Digest ([IO.Path]::Combine($Stage, 'payload')) $HelloDigest
+                [IO.File]::Delete([IO.Path]::Combine($Stage, 'payload'))
+            } else {
+                $Rejected = $false
+                try { Read-ZipPayload $Archive $Stage $Name }
+                catch { $Rejected = $_.Exception.Message -match '^(Unsafe archive path|ZIP contains a link)' }
+                if (!$Rejected) { throw 'ZIP traversal or link self-test failed' }
+            }
+            [IO.File]::Delete($Archive)
+            $Index++
+        }
+        if (!$OnWindows) {
+            & tar -czf ([IO.Path]::Combine($Stage, 'archive')) -C $Stage sample
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot create self-test tar archive' }
+            Read-TarPayload $Stage 'sample'
+            Assert-Digest ([IO.Path]::Combine($Stage, 'payload')) $HelloDigest
+        }
+        Write-Output 'Self-test passed (SHA-256 and archive paths)'
+    } finally { [IO.Directory]::Delete($Stage, $true) }
+}
+
+if ($Help) {
+    Write-Output "Usage: install.ps1 $InstallOptions"
+    Write-Output '  [-Version VERSION] [-Arch ARCH] [-Os OS] [-Libc LIBC] [-BaseUrl HTTPS_URL] [-Force] [-SelfTest]'
+    exit 0
+}
+if ($SelfTest) {
+    if ($Check) { throw 'Use either -Check or -SelfTest' }
+    Test-Installer
+    exit 0
+}
+if (!$BaseUrl) { $BaseUrl = Get-AppEnv 'BASE_URL' }
+if (!$BaseUrl) { $BaseUrl = $ReleaseBase }
+$BaseUri = $null
+if ($BaseUrl.Length -gt 2048 -or $BaseUrl -cnotmatch '\Ahttps://[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)*(:[0-9]{1,5})?(/[a-zA-Z0-9._~+/-]*)?\z' -or
+    "$BaseUrl/" -cmatch '/\.\.?/' -or ![Uri]::TryCreate($BaseUrl, [UriKind]::Absolute, [ref]$BaseUri) -or
+    $BaseUri.Scheme -ne 'https' -or $BaseUri.Port -eq 0) { throw 'Invalid HTTPS base URL' }
+$BaseUrl = $BaseUrl.TrimEnd('/')
+if (!$Version) { $Version = Get-AppEnv 'VERSION' }
+if (!$Version) { $Version = $ReleaseVersion }
+if ($Version -cne 'latest') { $Version = Get-ReleaseVersion $Version }
+if (!$Os) { $Os = Get-AppEnv 'OS' }
+if (!$Os) {
+    if ($OnWindows) { $Os = 'windows' }
+    elseif ($IsMacOS) { $Os = 'macos' }
+    elseif ($IsLinux) { $Os = 'linux' }
+    else { throw 'Unsupported host OS' }
+}
+$Os = $Os.ToLowerInvariant()
+if ($Os -notin @('linux','macos','windows')) { throw 'Unsupported release OS' }
+if (!$Arch) { $Arch = $env:ARCH }
+if (!$Arch) { $Arch = Get-AppEnv 'ARCH' }
+if (!$Arch) {
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        $Arch = $env:PROCESSOR_ARCHITEW6432
+        if (!$Arch) { $Arch = $env:PROCESSOR_ARCHITECTURE }
+    } else { $Arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+}
+$Arch = switch -Regex ($Arch) {
+    '\A(x86_64|x64|amd64)\z' { 'amd64' }
+    '\A(aarch64|arm64)\z' { 'arm64' }
+    '\A(i686|i386|x86|386|amd32)\z' { 'amd32' }
+    '\A(armv7l|armv7|armhf|arm32|arm)\z' { 'arm32' }
+    default { throw 'Unsupported release architecture' }
+}
+if (!$PSBoundParameters.ContainsKey('Libc')) {
+    $Libc = Get-AppEnv 'LIBC'
+    if ($null -eq $Libc) { $Libc = $LinuxLibc }
+}
+if ($Libc -cnotin @('glibc','musl','')) { throw 'Unsupported release libc' }
+if ($Os -ne 'linux') { $Libc = '' }
+$Suffix = ''
+if ($Libc) { $Suffix = "-$Libc" }
+$Target = "$Os-$Arch$Suffix"
+if ($ReleaseTargets -and $Target -cnotin ($ReleaseTargets -split ' ')) { throw "Unsupported release target: $Target" }
+$Ext = 'tar.gz'
+if ($Os -eq 'windows') {
+    $Ext = 'zip'
+    if ($AutoExe -eq '1' -and $ArchiveBin -notmatch '\.exe\z') { $ArchiveBin += '.exe' }
+}
+$Destination = Get-Destination $ArchiveBin
+if ($Check) {
+    if ($Version -ceq 'latest') { Write-Output "Version lookup: $BaseUrl/$LatestFile (offline; latest unresolved)" }
+    Write-Output "Target: $Target"
+    Write-Output "Archive: $BaseUrl/v$Version/$(Get-ArchiveName $Version)"
+    Write-Output "Destination: $Destination"
+    exit 0
+}
+Assert-Destination $Destination $Force.IsPresent
+$Stage = New-DownloadStage
+try {
+    if ($Version -ceq 'latest') {
+        $Pointer = [IO.Path]::Combine($Stage, 'latest')
+        Save-Https "$BaseUrl/$LatestFile" $Pointer 1024
+        $Version = Get-ReleaseVersion ([IO.File]::ReadAllText($Pointer) -creplace '\r?\n\z','')
+        if ($Version -ceq 'latest') { throw 'Invalid latest version' }
+    }
+    $ArchiveName = Get-ArchiveName $Version
+    $ReleaseUrl = "$BaseUrl/v$Version"
+    $Manifest = [IO.Path]::Combine($Stage, 'sums')
+    $Archive = [IO.Path]::Combine($Stage, 'archive')
+    Save-Https "$ReleaseUrl/$ChecksumsFile" $Manifest 1048576
+    $Expected = Get-ManifestDigest $Manifest $ArchiveName
+    Save-Https "$ReleaseUrl/$ArchiveName" $Archive 268435456
+    Assert-Digest $Archive $Expected
+    if ($Ext -eq 'zip') { Read-ZipPayload $Archive $Stage $ArchiveBin }
+    else { Read-TarPayload $Stage $ArchiveBin }
+    Install-VerifiedPayload ([IO.Path]::Combine($Stage, 'payload')) $Destination $Force.IsPresent
+} finally { [IO.Directory]::Delete($Stage, $true) }

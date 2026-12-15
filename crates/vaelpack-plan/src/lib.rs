@@ -25,6 +25,7 @@ mod nuget;
 mod pacman;
 pub mod ports;
 pub mod pro;
+mod release_installer;
 mod remote_installer;
 pub mod remote_ps1;
 pub mod ruby;
@@ -483,21 +484,46 @@ pub struct Package {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_hook: Option<String>,
 }
-/// Author-supplied location and digest for a Linux x86-64 raw executable.
-///
-/// The DNS-style URL is an author assertion; no lookup proves it resolves
-/// publicly, and its digest is not verified during generation. The generated script requires
-/// an existing trusted prefix and bin directory; their parents must be trusted
-/// and must not be concurrently modified. It never executes the downloaded file.
+/// Source and naming metadata for a pinned executable or a checksummed release.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteInstallerMetadata {
     /// Public HTTPS URL, without credentials, query, fragment, or port.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     /// Hexadecimal SHA-256 digest of the executable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
-    /// Safe single-component destination filename.
+    /// Release asset name stem, or destination filename for a pinned executable.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// HTTPS release root, containing `v<VERSION>/` and optionally `latest.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Default version, or `latest`. Defaults to the project version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Latest version pointer at the release root. Defaults to `latest.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_file: Option<String>,
+    /// Manifest in the version directory. Defaults to `SHA256SUMS.txt`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksums_file: Option<String>,
+    /// Archive filename pattern. Defaults to `{name}-{version}-{os}-{arch}{libc_suffix}.{ext}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_template: Option<String>,
+    /// Executable filename, defaulting to `name` or the project name (plus `.exe` on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_name: Option<String>,
+    /// Uppercase ASCII environment namespace. Defaults to the sanitized project name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_prefix: Option<String>,
+    /// Linux libc suffix: `glibc` (default), `musl`, or an empty string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linux_libc: Option<String>,
+    /// Supported release triples; empty allows all recognized triples.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<String>,
 }
 /// Metadata for a local Homebrew formula for one existing executable archive.
 ///
@@ -4205,6 +4231,8 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             "{}-{}-{}-{arch}.{}",
             plan.project.name, plan.project.version, target.os, package.format
         )
+    } else if package.format == "remote-sh" && release_installer::is_release(package) {
+        format!("{}-{}-install.sh", plan.project.name, plan.project.version)
     } else if package.format == "remote-ps1" {
         format!("{}-{}-install.ps1", plan.project.name, plan.project.version)
     } else if package.format == "brew" {
@@ -4257,7 +4285,11 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
             plan.project.name, plan.project.version, package.format
         )
     };
-    if filename.contains('/') || filename.contains('\\') || filename == "." || filename == ".." {
+    if filename.is_empty()
+        || filename.contains(['/', '\\', ':'])
+        || filename.ends_with(['.', ' '])
+        || filename.chars().any(char::is_control)
+    {
         return Err("invalid output filename".into());
     }
     Ok(filename)
@@ -5219,22 +5251,8 @@ fn package_with_outputs_inner(
             drop(stage);
         } else if package.format == "nuget" {
             nuget::write(&dest, plan, package)?;
-        } else if package.format == "remote-sh" {
-            remote_installer::write(
-                &dest,
-                package
-                    .remote_installer
-                    .as_ref()
-                    .ok_or("remote installer requires metadata")?,
-            )?;
-        } else if package.format == "remote-ps1" {
-            remote_ps1::write(
-                &dest,
-                package
-                    .remote_installer
-                    .as_ref()
-                    .ok_or("remote-ps1 requires remote_installer metadata")?,
-            )?;
+        } else if matches!(package.format.as_str(), "remote-sh" | "remote-ps1") {
+            remote_installer::write(&dest, plan, package)?;
         } else if matches!(package.format.as_str(), "choco" | "chocolatey") {
             choco::write(
                 &dest,
@@ -5491,6 +5509,7 @@ fn build_archive_options(
     Ok(vaelpack_archive::ArchiveOptions {
         wrap_in_directory,
         extra_files,
+        installer_project: Some(plan.project.name.clone()),
     })
 }
 
