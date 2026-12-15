@@ -29,7 +29,8 @@ env:
 jobs:
   build:
     # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
-    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
+    # Windows/macOS validation is mandatory via SSH targets: see eng/README.md
+    # (never queue macos-latest/windows-latest here; they queue forever).
     runs-on: linux-amd64
     timeout-minutes: 15
     permissions:
@@ -203,7 +204,8 @@ jobs:
           if-no-files-found: error
   publish-release:
     # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
-    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
+    # Windows/macOS validation is mandatory via SSH targets: see eng/README.md
+    # (never queue macos-latest/windows-latest here; they queue forever).
     needs: [build]
     runs-on: linux-amd64
     timeout-minutes: 10
@@ -249,11 +251,23 @@ jobs:
             release/install.sh
             release/install.ps1
           sbom-path: release/vaelpack-${{ needs.build.outputs.version }}.cdx.json
-      - name: Create draft GitHub release
+      - name: Create draft GitHub release or refresh an existing draft
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag --generate-notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          if EXISTING_DRAFT="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$EXISTING_DRAFT" = "false" ]; then
+              echo "error: release $GITHUB_REF_NAME is already published; refusing to mutate" >&2
+              exit 1
+            fi
+            test "$EXISTING_DRAFT" = "true"
+            gh release upload "$GITHUB_REF_NAME" release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag --generate-notes
+          fi
       - name: Verify uploaded release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -291,4 +305,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false
+          EXPECTED_TAG_OID: ${{ needs.build.outputs.tag_oid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REMOTE_TAG_OID="$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${GITHUB_REF_NAME}" | awk '{print $1}')"
+          test -n "$REMOTE_TAG_OID" && test "$REMOTE_TAG_OID" = "$EXPECTED_TAG_OID"
+          gh release edit "$GITHUB_REF_NAME" --draft=false

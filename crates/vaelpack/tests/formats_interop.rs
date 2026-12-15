@@ -325,12 +325,21 @@ fn oci_matrix_skopeo_and_podman_verify_real_architectures() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[allow(clippy::too_many_lines)]
 fn docker_buildx_scratch_image_platform_interop() {
     if !tool_on_path("docker") {
         return;
     }
-    // Skip gracefully when no builder/daemon is available; a FROM scratch
-    // build otherwise needs no network.
+    // Detect headless/no-daemon environments up front only. Once a daemon
+    // and buildx are present, every packaging failure below is asserted
+    // unconditionally -- never swallowed.
+    let daemon_ok = Command::new("docker")
+        .args(["info"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !daemon_ok {
+        return;
+    }
     let buildx_ok = Command::new("docker")
         .args(["buildx", "version"])
         .output()
@@ -340,14 +349,22 @@ fn docker_buildx_scratch_image_platform_interop() {
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    fs::write(root.join("demo"), b"demo-binary").unwrap();
+    // Non-host targets only: linux/arm/v7 (arm32) and linux/arm64. FROM
+    // scratch + COPY needs zero QEMU emulation and zero network.
+    let build = root.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("demo-linux-arm"), b"demo-binary-arm").unwrap();
+    fs::write(build.join("demo-linux-arm64"), b"demo-binary-arm64").unwrap();
     fs::write(
         root.join("vpack.ts"),
         r#"
 export default defineConfig({
   project: { name: "demo", version: "1.0.0" },
-  targets: [{ os: "linux", arch: "amd64" }],
-  artifacts: [{ id: "demo", path: "demo" }],
+  targets: [
+    { os: "linux", arch: "arm32" },
+    { os: "linux", arch: "arm64" },
+  ],
+  artifacts: [{ id: "demo", path: "build/demo-{os}-{arch}", matrix: true }],
   packages: [{
     format: "docker",
     artifacts: ["demo"],
@@ -363,19 +380,12 @@ export default defineConfig({
     )
     .unwrap();
     let out = run_vpack(root, &["package"]);
-    if !out.status.success() {
-        // No builder available in this environment (e.g. daemon unavailable);
-        // the argv is still covered by unit tests with a mock docker binary.
-        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(
-            stderr.contains("docker buildx")
-                || stderr.contains("builder")
-                || stderr.contains("daemon")
-                || stderr.contains("Cannot connect"),
-            "buildx package failed unexpectedly: {stderr}"
-        );
-        return;
-    }
+    assert!(
+        out.status.success(),
+        "buildx package failed with a daemon present:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let dist = root.join("dist");
     let mut candidates: Vec<PathBuf> = fs::read_dir(&dist)
         .unwrap()
@@ -384,35 +394,50 @@ export default defineConfig({
         .filter(|p| p.extension().is_some_and(|x| x == "tar"))
         .collect();
     candidates.sort();
-    assert_eq!(candidates.len(), 1, "buildx dist: {candidates:?}");
-    let path = candidates.remove(0);
-    let image = read_oci(&path);
-    let arch = image.platform["architecture"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| image.config["architecture"].as_str().unwrap_or_default());
-    assert_eq!(
-        arch, "amd64",
-        "platform={} config={}",
-        image.platform, image.config
-    );
-    if image.platform.get("os").is_some() {
-        assert_eq!(image.platform["os"], "linux");
-    }
-    if tool_on_path("skopeo") {
-        let source = format!("oci-archive:{}", path.display());
-        let inspected = Command::new("skopeo")
-            .args(["inspect", &source])
-            .output()
-            .unwrap();
-        assert!(
-            inspected.status.success(),
-            "skopeo inspect buildx output failed: {}",
-            String::from_utf8_lossy(&inspected.stderr)
-        );
-        let info: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
-        assert_eq!(info["Architecture"], "amd64");
-        assert_eq!(info["Os"], "linux");
+    assert_eq!(candidates.len(), 2, "buildx dist: {candidates:?}");
+    // (file suffix, expected architecture, expected variant)
+    let expected = [("arm", "arm", Some("v7")), ("arm64", "arm64", None)];
+    for (suffix, want_arch, want_variant) in expected {
+        let path = candidates
+            .iter()
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(&format!("linux-{suffix}"))
+            })
+            .unwrap_or_else(|| panic!("no buildx output for linux-{suffix}: {candidates:?}"));
+        let image = read_oci(path);
+        assert_eq!(image.platform["architecture"], want_arch, "{path:?}");
+        assert_eq!(image.platform["os"], "linux", "{path:?}");
+        assert_eq!(image.config["architecture"], want_arch, "{path:?}");
+        assert_eq!(image.config["os"], "linux", "{path:?}");
+        if let Some(variant) = want_variant {
+            assert_eq!(image.platform["variant"], variant, "{path:?}");
+            assert_eq!(image.config["variant"], variant, "{path:?}");
+        }
+        if tool_on_path("skopeo") {
+            let source = format!("oci-archive:{}", path.display());
+            let inspected = Command::new("skopeo")
+                .args(["inspect", &source])
+                .output()
+                .unwrap();
+            assert!(
+                inspected.status.success(),
+                "skopeo inspect buildx output failed: {}",
+                String::from_utf8_lossy(&inspected.stderr)
+            );
+            let info: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+            assert_eq!(info["Architecture"], want_arch, "{path:?}");
+            assert_eq!(info["Os"], "linux", "{path:?}");
+            if let Some(variant) = want_variant {
+                // skopeo may omit Variant in inspect output; the OCI
+                // platform/config variant is asserted unconditionally above.
+                if let Some(seen) = info["Variant"].as_str().filter(|v| !v.is_empty()) {
+                    assert_eq!(seen, variant, "{path:?}");
+                }
+            }
+        }
     }
 }
 
@@ -519,7 +544,10 @@ fn assert_rpm2cpio(path: &Path, payload: &[u8]) {
         .unwrap();
     let done = extractor.wait_with_output().unwrap();
     assert!(done.status.success(), "cpio -id failed");
-    let candidates = [dir.path().join("usr/bin/demo")];
+    let candidates = [
+        dir.path().join("usr/bin/demo"),
+        dir.path().join("usr/bin/demo-linux-amd64"),
+    ];
     let found = candidates
         .iter()
         .find_map(|p| fs::read(p).ok())
@@ -540,8 +568,28 @@ fn multi_format_release_layouts_and_real_rpm_tools() {
         fs::set_permissions(root.join("demo"), fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::write(root.join("demo.exe"), b"MZ-demo-payload").unwrap();
+    // Matrix artifacts for the non-host target linux/x86_64 (display arch
+    // amd64): required so this test passes identically on Linux, macOS and
+    // Windows hosts instead of failing with "non-host targets require
+    // matrix artifacts".
+    let build = root.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join("demo-linux-amd64"), payload).unwrap();
+    fs::write(build.join("demo-linux-amd64.exe"), b"MZ-demo-payload").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(
+            build.join("demo-linux-amd64"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
     fs::write(root.join("postinstall.sh"), "#!/bin/sh\nexit 0\n").unwrap();
     let sha = "a".repeat(64);
+    // demo/win are the matrix artifacts for the linux/x86_64 target. The
+    // native duplicates back the formats that do not support matrix
+    // packages (msi/choco/msix/flatpak), which reject matrix artifacts.
     fs::write(
         root.join("vpack.ts"),
         r#"
@@ -549,23 +597,25 @@ export default defineConfig({
   project: { name: "demo", version: "1.0.0", license: "MIT" },
   targets: [{ os: "linux", arch: "x86_64" }],
   artifacts: [
-    { id: "demo", path: "demo", npmOs: "linux", npmCpu: "x64", debArchitecture: "amd64", rpmArchitecture: "x86_64", pacmanArchitecture: "x86_64" },
-    { id: "win", path: "demo.exe" },
+    { id: "demo", path: "build/demo-{os}-{arch}", matrix: true, npmOs: "linux", npmCpu: "x64", debArchitecture: "amd64", rpmArchitecture: "x86_64", pacmanArchitecture: "x86_64", debArchitectures: { "linux-amd64": "amd64" }, rpmArchitectures: { "linux-amd64": "x86_64" }, pacmanArchitectures: { "linux-amd64": "x86_64" }, npmPlatforms: { "linux-amd64": { os: "linux", cpu: "x64" } } },
+    { id: "win", path: "build/demo-{os}-{arch}.exe", matrix: true },
+    { id: "demo-native", path: "demo" },
+    { id: "win-native", path: "demo.exe" },
   ],
   packages: [
     { format: "tar.gz", artifacts: ["demo"] },
     { format: "zip", artifacts: ["demo"] },
-    { format: "deb", artifacts: ["demo"], deb: { architecture: "amd64", maintainer: "Neotales <release@example.org>", description: "Demo CLI" } },
-    { format: "rpm", artifacts: ["demo"], rpm: { architecture: "x86_64", release: "1", license: "MIT", summary: "Demo CLI" } },
-    { format: "pacman", artifacts: ["demo"], pacman: { architecture: "x86_64", description: "Demo CLI", backend: "native", license: "MIT", url: "https://example.org" } },
+    { format: "deb", artifacts: ["demo"], deb: { architectures: { "linux-amd64": "amd64" }, architecture: "amd64", maintainer: "Neotales <release@example.org>", description: "Demo CLI" } },
+    { format: "rpm", artifacts: ["demo"], rpm: { architectures: { "linux-amd64": "x86_64" }, architecture: "x86_64", release: "1", license: "MIT", summary: "Demo CLI" } },
+    { format: "pacman", artifacts: ["demo"], pacman: { architectures: { "linux-amd64": "x86_64" }, architecture: "x86_64", description: "Demo CLI", backend: "native", license: "MIT", url: "https://example.org" } },
     { format: "macos-pkg", artifacts: ["demo"], macosPkg: { identifier: "dev.neotales.demo", installLocation: "/usr/local/bin", minOsVersion: "13.0", hostArchitectures: ["arm64", "x86_64"], postinstall: "postinstall.sh" } },
-    { format: "msi", artifacts: ["win"], msi: { productName: "Demo", manufacturer: "Neotales", upgradeCode: "11111111-2222-3333-4444-555555555555", architecture: "x64", mode: "wxs" } },
-    { format: "choco", artifacts: ["win"], choco: { authors: "Neotales", description: "Demo CLI", tags: ["cli"] } },
-    { format: "msix", artifacts: ["win"], msix: { identityName: "Neotales.Demo", publisher: "CN=Neotales", publisherDisplayName: "Neotales", displayName: "Demo", description: "Demo CLI", architecture: "x64", executable: "demo.exe" } },
-    { format: "flatpak", artifacts: ["demo"], flatpak: { appId: "org.neotales.Demo", runtime: "org.freedesktop.Platform", runtimeVersion: "24.08", sdk: "org.freedesktop.Sdk", command: "demo", summary: "Demo CLI" } },
+    { format: "msi", artifacts: ["win-native"], msi: { productName: "Demo", manufacturer: "Neotales", upgradeCode: "11111111-2222-3333-4444-555555555555", architecture: "x64", mode: "wxs" } },
+    { format: "choco", artifacts: ["win-native"], choco: { authors: "Neotales", description: "Demo CLI", tags: ["cli"] } },
+    { format: "msix", artifacts: ["win-native"], msix: { identityName: "Neotales.Demo", publisher: "CN=Neotales", publisherDisplayName: "Neotales", displayName: "Demo", description: "Demo CLI", architecture: "x64", executable: "demo.exe" } },
+    { format: "flatpak", artifacts: ["demo-native"], flatpak: { appId: "org.neotales.Demo", runtime: "org.freedesktop.Platform", runtimeVersion: "24.08", sdk: "org.freedesktop.Sdk", command: "demo", summary: "Demo CLI" } },
     { format: "ports", artifacts: [], ports: { category: "devel", maintainer: "ports@example.org", comment: "Demo CLI tool", description: "Demo CLI packaged with Vaelpack", masterSites: "https://example.org/releases/", license: "MIT", bin: ["demo"] } },
     { format: "cargo-binstall", artifacts: ["demo"], cargoBinstall: { bin: "demo" } },
-    { format: "npm", artifacts: ["demo"], npm: { os: "linux", cpu: "x64", bin: "demo" } },
+    { format: "npm", artifacts: ["demo"], npm: { platforms: { "linux-amd64": { os: "linux", cpu: "x64" } }, os: "linux", cpu: "x64", bin: "demo" } },
   ],
   checksums: { algorithms: ["sha256"] },
   sbom: { formats: ["spdx", "cyclonedx"], author: "Neotales" },
@@ -594,7 +644,7 @@ export default defineConfig({
     };
 
     // tar.gz / zip payloads
-    let tarball = gz_tar_entries(&dist.join("demo-1.0.0.tar.gz"));
+    let tarball = gz_tar_entries(&list_dist("-linux-amd64.tar.gz"));
     assert!(
         tarball.values().any(|v| v == payload),
         "tar.gz payload missing: {:?}",
@@ -655,14 +705,14 @@ export default defineConfig({
     assert_rpm2cpio(&rpm_path, payload);
 
     // pacman native
-    let pacman = gz_tar_entries(&dist.join("demo-1.0.0-1-x86_64.pkg.tar.gz"));
+    let pacman = gz_tar_entries(&list_dist("-1-x86_64.pkg.tar.gz"));
     let pkginfo = String::from_utf8_lossy(&pacman[".PKGINFO"]).into_owned();
     assert!(pkginfo.contains("pkgname = demo"), "{pkginfo}");
     assert!(pkginfo.contains("arch = x86_64"), "{pkginfo}");
     assert!(pacman.values().any(|v| v == payload), "pacman payload");
 
     // macos-pkg
-    let pkg_entries = gz_tar_entries(&dist.join("demo-1.0.0.pkg.tar.gz"));
+    let pkg_entries = gz_tar_entries(&list_dist("-linux-amd64.pkg.tar.gz"));
     assert!(!pkg_entries.is_empty(), "macos-pkg tar must not be empty");
 
     // msi (.wxs) / choco / msix

@@ -191,12 +191,14 @@ fn start_tls_redirect_server(
     root: &Path,
     _interpreter: &str,
     plain_port: u16,
-) -> Option<(u16, Child, PathBuf)> {
-    let openssl = tool_path("openssl")?;
-    let python3 = tool_path("python3")?;
+) -> (u16, Child, PathBuf) {
+    let openssl =
+        tool_path("openssl").expect("openssl is required on Unix for the real HTTPS redirect test");
+    let python3 =
+        tool_path("python3").expect("python3 is required on Unix for the real HTTPS redirect test");
     let cert = root.join("tls-cert.pem");
     let key = root.join("tls-key.pem");
-    let ok = Command::new(&openssl)
+    let cert_out = Command::new(&openssl)
         .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
         .arg(&key)
         .args(["-out"])
@@ -210,36 +212,57 @@ fn start_tls_redirect_server(
             "-addext",
             "subjectAltName=IP:127.0.0.1",
         ])
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        return None;
-    }
+        .output()
+        .expect("failed to run openssl to create the loopback TLS certificate");
+    assert!(
+        cert_out.status.success(),
+        "openssl certificate generation failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cert_out.stdout),
+        String::from_utf8_lossy(&cert_out.stderr)
+    );
     let tls_port = free_port();
     let ready = root.join("tls-ready");
     let count = root.join("tls-count");
     let script = root.join("tls-server.py");
     fs::write(
         &script,
-        "import ssl,socket,sys\n\
-         port=int(sys.argv[1]); plain=sys.argv[2]; cert=sys.argv[3]; key=sys.argv[4]; ready=sys.argv[5]; count=sys.argv[6]\n\
-         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert,key)\n\
-         srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); srv.bind(('127.0.0.1',port)); srv.listen(5)\n\
-         open(ready,'w').write('ready')\n\
-         while True:\n\
-         \x20try:\n\
-         \x20    conn,_=srv.accept()\n\
-         \x20    try:\n\
-         \x20        tls=ctx.wrap_socket(conn,server_side=True)\n\
-         \x20        data=b''\n\
-         \x20        while b'\\r\\n\\r\\n' not in data and len(data)<65536: data+=tls.recv(4096)\n\
-         \x20        open(count,'a').write('req\\n')\n\
-         \x20        tls.sendall(f'HTTP/1.1 302 Found\\r\\nLocation: http://127.0.0.1:{plain}/archive\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n\
-         \x20        tls.close()\n\
-         \x20    except Exception: pass\n\
-         except Exception: break\n",
+        r#"import ssl, socket, sys
+port = int(sys.argv[1])
+plain = sys.argv[2]
+cert = sys.argv[3]
+key = sys.argv[4]
+ready = sys.argv[5]
+count = sys.argv[6]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(5)
+open(ready, "w").write("ready")
+while True:
+    try:
+        conn, _ = srv.accept()
+    except Exception:
+        break
+    try:
+        tls = ctx.wrap_socket(conn, server_side=True)
+        data = b""
+        while b"\r\n\r\n" not in data and len(data) < 65536:
+            data += tls.recv(4096)
+        open(count, "a").write("req\n")
+        tls.sendall(f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{plain}/archive\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode())
+        tls.close()
+    except Exception:
+        pass
+"#,
     )
-    .ok()?;
+    .expect("failed to write the Python TLS redirect server script");
+    let log_path = root.join("tls-server.stderr.log");
+    let log_file = fs::File::create(&log_path).expect("failed to create TLS server log file");
+    let log_file_err = log_file
+        .try_clone()
+        .expect("failed to clone TLS server log file handle");
     let mut child = Command::new(&python3)
         .arg(&script)
         .arg(tls_port.to_string())
@@ -248,15 +271,22 @@ fn start_tls_redirect_server(
         .arg(&key)
         .arg(&ready)
         .arg(&count)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_file_err))
         .spawn()
-        .ok()?;
+        .expect("failed to start the Python TLS redirect server");
     if wait_for_file(&ready, &mut child) {
-        Some((tls_port, child, count))
+        (tls_port, child, count)
     } else {
         let _ = child.kill();
-        None
+        let _ = child.wait();
+        let diagnostics = fs::read_to_string(&log_path).unwrap_or_default();
+        panic!(
+            "Python TLS redirect server ({}) failed to become ready on Unix; \
+             diagnostics from {}:\n{diagnostics}",
+            script.display(),
+            log_path.display()
+        );
     }
 }
 
@@ -265,38 +295,42 @@ fn start_tls_redirect_server(
     root: &Path,
     interpreter: &str,
     plain_port: u16,
-) -> Option<(u16, Child, PathBuf)> {
+) -> (u16, Child, PathBuf) {
     let tls_port = free_port();
     let ready = root.join("tls-ready");
     let count = root.join("tls-count");
     let script = root.join("tls-server.ps1");
     fs::write(
         &script,
-        format!(
-            "param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile)\n\
-             $ErrorActionPreference='Stop'\n\
-             $cert = New-SelfSignedCertificate -DnsName '127.0.0.1' -CertStoreLocation 'Cert:\\CurrentUser\\My' -KeyExportPolicy Exportable -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter ((Get-Date).AddDays(1))\n\
-             try {{\n\
-             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port); $listener.Start()\n\
-             [IO.File]::WriteAllText($ReadyFile,'ready')\n\
-             while($true){{\n\
-             $client=$listener.AcceptTcpClient()\n\
-             try{{\n\
-             $ssl=[Net.Security.SslStream]::new($client.GetStream(),$false)\n\
-             $ssl.AuthenticateAsServer($cert,$false,[Security.Authentication.SslProtocols]::Tls12,$false)\n\
-             $reader=[IO.StreamReader]::new($ssl)\n\
-             $line=$reader.ReadLine()\n\
-             while($null -ne $line -and $line -ne ''){{ $line=$reader.ReadLine() }}\n\
-             [IO.File]::AppendAllText($CountFile,\"req`n\")\n\
-             $resp=\"HTTP/1.1 302 Found`r`nLocation: http://127.0.0.1:$PlainPort/archive`r`nContent-Length: 0`r`nConnection: close`r`n`r`n\"\n\
-             $bytes=[Text.Encoding]::ASCII.GetBytes($resp)\n\
-             $ssl.Write($bytes,0,$bytes.Length); $ssl.Flush(); $ssl.Dispose()\n\
-             }} catch {{}} finally {{ try{{$client.Close()}}catch{{}} }}\n\
-             }}\n\
-             }} finally {{ if($cert){{ Remove-Item (\"Cert:\\CurrentUser\\My\\\"+$cert.Thumbprint) -ErrorAction SilentlyContinue }} }}\n"
-        ),
+        r#"param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile)
+$ErrorActionPreference='Stop'
+$cert = New-SelfSignedCertificate -DnsName '127.0.0.1' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter ((Get-Date).AddDays(1))
+try {
+$listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port); $listener.Start()
+[IO.File]::WriteAllText($ReadyFile,'ready')
+while($true){
+$client=$listener.AcceptTcpClient()
+try{
+$ssl=[Net.Security.SslStream]::new($client.GetStream(),$false)
+$ssl.AuthenticateAsServer($cert,$false,[Security.Authentication.SslProtocols]::Tls12,$false)
+$reader=[IO.StreamReader]::new($ssl)
+$line=$reader.ReadLine()
+while($null -ne $line -and $line -ne ''){ $line=$reader.ReadLine() }
+[IO.File]::AppendAllText($CountFile,"req`n")
+$resp="HTTP/1.1 302 Found`r`nLocation: http://127.0.0.1:$PlainPort/archive`r`nContent-Length: 0`r`nConnection: close`r`n`r`n"
+$bytes=[Text.Encoding]::ASCII.GetBytes($resp)
+$ssl.Write($bytes,0,$bytes.Length); $ssl.Flush(); $ssl.Dispose()
+} catch {} finally { try{$client.Close()}catch{} }
+}
+} finally { if($cert){ Remove-Item ("Cert:\CurrentUser\My\"+$cert.Thumbprint) -ErrorAction SilentlyContinue } }
+"#,
     )
-    .ok()?;
+    .expect("failed to write the PowerShell TLS redirect server script");
+    let log_path = root.join("tls-server.stderr.log");
+    let log_file = fs::File::create(&log_path).expect("failed to create TLS server log file");
+    let log_file_err = log_file
+        .try_clone()
+        .expect("failed to clone TLS server log file handle");
     let mut command = Command::new(interpreter);
     command.args(["-NoProfile", "-NonInteractive"]);
     command.args(["-ExecutionPolicy", "Bypass"]);
@@ -313,15 +347,24 @@ fn start_tls_redirect_server(
         .arg(&ready)
         .arg("-CountFile")
         .arg(&count)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_file_err))
         .spawn()
-        .ok()?;
+        .unwrap_or_else(|err| {
+            panic!("failed to start the PowerShell TLS redirect server with {interpreter}: {err}")
+        });
     if wait_for_file(&ready, &mut child) {
-        Some((tls_port, child, count))
+        (tls_port, child, count)
     } else {
         let _ = child.kill();
-        None
+        let _ = child.wait();
+        let diagnostics = fs::read_to_string(&log_path).unwrap_or_default();
+        panic!(
+            "PowerShell TLS redirect server ({}) failed to become ready via {interpreter} \
+             on Windows; diagnostics from {}:\n{diagnostics}",
+            script.display(),
+            log_path.display()
+        );
     }
 }
 
@@ -330,8 +373,8 @@ fn start_tls_redirect_server(
     _root: &Path,
     _interpreter: &str,
     _plain_port: u16,
-) -> Option<(u16, Child, PathBuf)> {
-    None
+) -> (u16, Child, PathBuf) {
+    panic!("real HTTPS redirect tests are supported only on Unix and Windows")
 }
 
 #[test]
@@ -804,13 +847,10 @@ function Unused-HttpTransport",
 
 fn ps_release_https_redirect(root: &Path, interpreter: &str) {
     let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
-    let Some((tls_port, mut server, tls_count_file)) =
-        start_tls_redirect_server(root, interpreter, plain_port)
-    else {
-        plain_stop.store(true, Ordering::SeqCst);
-        let _ = plain_thread.join();
-        return;
-    };
+    // Panics loudly (with server diagnostics) if the real TLS server
+    // cannot start; this test must never silently pass without a handshake.
+    let (tls_port, mut server, tls_count_file) =
+        start_tls_redirect_server(root, interpreter, plain_port);
     let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
     // ONLY relax certificate validation for the self-signed loopback cert
     // inside Save-Https; AllowAutoRedirect, the hop loop, and Assert-HttpsUri
@@ -854,9 +894,12 @@ fn ps_release_https_redirect(root: &Path, interpreter: &str) {
     );
     assert!(!dest.exists());
     assert!(!marker.exists());
-    let tls_count = fs::read_to_string(&tls_count_file)
+    let https_hits = fs::read_to_string(&tls_count_file)
         .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
-    assert!(tls_count >= 1, "HTTPS server must receive the TLS request");
+    assert!(
+        https_hits >= 1,
+        "real TLS server must handle the HTTPS request and return a 302 redirect to plain HTTP (https_hits >= 1)"
+    );
     assert_eq!(
         plain_count.load(Ordering::SeqCst),
         0,
@@ -1265,19 +1308,15 @@ printf 200
 
     #[test]
     fn bash_release_refuses_real_https_to_http_redirect() {
-        let Some(real_curl) = tool_path("curl") else {
-            return;
-        };
+        let real_curl =
+            tool_path("curl").expect("real curl is required for the HTTPS redirect test");
         let root = fixture();
         let root = root.path();
         let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
-        let Some((tls_port, mut server, tls_count_file)) =
-            start_tls_redirect_server(root, "unused", plain_port)
-        else {
-            plain_stop.store(true, Ordering::SeqCst);
-            let _ = plain_thread.join();
-            return;
-        };
+        // Panics loudly (with server diagnostics) if the real TLS server
+        // cannot start; never silently return without a TLS handshake.
+        let (tls_port, mut server, tls_count_file) =
+            start_tls_redirect_server(root, "unused", plain_port);
         let cert = root.join("tls-cert.pem");
         // Minimal curl wrapper: only add --cacert, exec the real system curl
         // preserving every installer flag.
@@ -1309,9 +1348,12 @@ printf 200
         let _ = plain_thread.join();
         expect_error(&output, "download failed");
         assert!(!dest.exists());
-        let tls_count = fs::read_to_string(&tls_count_file)
+        let https_hits = fs::read_to_string(&tls_count_file)
             .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
-        assert!(tls_count >= 1, "HTTPS server must receive the TLS request");
+        assert!(
+            https_hits >= 1,
+            "real TLS server must handle the HTTPS request and return a 302 redirect to plain HTTP (https_hits >= 1)"
+        );
         assert_eq!(
             plain_count.load(Ordering::SeqCst),
             0,

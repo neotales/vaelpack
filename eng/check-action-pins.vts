@@ -10,15 +10,29 @@
  * - every actions/checkout step sets `persist-credentials: false`,
  * - every guarded job (name matches version/audit/publish/release as a
  *   `-`/`_`-delimited segment, or grants contents/id-token/attestations/
- *   packages `write` at job level) carries a direct job-level `if:` (4-space
- *   indent, before `steps:`, never from comments or step conditions) whose
+ *   packages `write` at job level) carries a direct job-level `if:` whose
  *   top-level `&&` clauses include BOTH
  *   `github.event_name == 'push'` AND `startsWith(github.ref, 'refs/tags/v')`
  *   with no top-level `||` disjunction,
  * - privileged jobs (any of the write permissions above) reference neither
  *   Swatinem/rust-cache nor actions/cache,
- * - YAML anchors, aliases, explicit tags, and flow mappings are rejected
- *   (outside `run:` block scalars; GitHub ${{ }} expressions are stripped).
+ * - YAML anchors, aliases, explicit tags, flow mappings (except the one
+ *   permitted empty mapping in `permissions: {}`), flow sequences
+ *   containing objects, merge keys, quoted mapping keys, tab indentation,
+ *   mixed/ambiguous sibling indents under `jobs:`, orphan mapping keys,
+ *   misplaced `permissions:`/`if:` keys, and unrecognized YAML syntax are
+ *   rejected (outside `run:` block scalars; GitHub ${{ }} expressions are
+ *   stripped for the flow checks).
+ *
+ * Job structure is discovered dynamically, never assuming a fixed indent:
+ * under top-level `jobs:` the job mapping indent is the indent of the first
+ * non-empty, non-comment key (which must be > 0); inside each job block the
+ * job-level property indent is the indent of its first key (which must be
+ * > the job indent). ALL lines at the job-level property indent across the
+ * ENTIRE job block are scanned, both before and after `steps:`, so a
+ * job-level `permissions:` or `if:` placed after `steps:` is always
+ * detected. Mixed sibling indents and any other unrecognized structure
+ * fail closed, so no valid-YAML obfuscation can bypass these checks.
  *
  * Lines are split on /\r\n|[\r\n]/ and indentation is matched with [ \t]
  * (YAML s-white), never \s.
@@ -53,11 +67,6 @@ function indentOf(line: string): number {
 
 function stripExpressions(line: string): string {
   return line.replace(/\$\{\{[^}]*\}\}/g, '');
-}
-
-function stripComment(line: string): string {
-  const idx = line.indexOf(' #');
-  return idx === -1 ? line : line.slice(0, idx);
 }
 
 /** Strip a trailing ` # ...` comment that is outside single/double quotes. */
@@ -153,6 +162,9 @@ function guardError(rawValue: string): string | null {
   if (expr.startsWith('${{') && expr.endsWith('}}')) {
     expr = expr.slice(3, -2).trim();
   }
+  if (/^[>|]/.test(expr)) {
+    return 'block scalar if: rejected on guarded jobs';
+  }
   if (hasTopLevelOperator(expr, '||')) {
     return 'top-level || disjunction bypasses the tag-push guard';
   }
@@ -164,11 +176,92 @@ function guardError(rawValue: string): string | null {
   return null;
 }
 
+function unquoteKey(rawKey: string): string {
+  if (rawKey.startsWith('"') && rawKey.endsWith('"')) {
+    try {
+      return String(JSON.parse(rawKey));
+    } catch {
+      return rawKey.slice(1, -1);
+    }
+  }
+  if (rawKey.startsWith("'") && rawKey.endsWith("'")) {
+    return rawKey.slice(1, -1).replace(/''/g, "'");
+  }
+  return rawKey;
+}
+
+function unquoteScalar(value: string): string {
+  const v = value.trim();
+  if (
+    (v.startsWith('"') && v.endsWith('"') && v.length >= 2) ||
+    (v.startsWith("'") && v.endsWith("'") && v.length >= 2)
+  ) {
+    return unquoteKey(v);
+  }
+  return v;
+}
+
+type ParsedKey = {
+  key: string;
+  rawKey: string;
+  quoted: boolean;
+  value: string;
+};
+
+function parseKeyAt(content: string): ParsedKey | null {
+  const noComment = stripTrailingComment(content).replace(/[ \t]+$/, '');
+  const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:(?:[ \t]+(.*))?$/.exec(noComment);
+  if (quoted) {
+    return {
+      key: unquoteKey(quoted[1]),
+      rawKey: quoted[1],
+      quoted: true,
+      value: (quoted[2] ?? '').trim(),
+    };
+  }
+  const plain = /^([A-Za-z0-9_.\-]+):(?:[ \t]+(.*))?$/.exec(noComment);
+  if (plain) {
+    return {
+      key: plain[1],
+      rawKey: plain[1],
+      quoted: false,
+      value: (plain[2] ?? '').trim(),
+    };
+  }
+  return null;
+}
+
+type LogicalLine = {
+  idx: number;
+  lineNo: number;
+  /** Raw content before the leading indentation. */
+  content: string;
+  indent: number;
+  hasTabIndent: boolean;
+  trimmed: string;
+  isBlank: boolean;
+  isComment: boolean;
+  isSeq: boolean;
+  seqIndent: number;
+  key: string | null;
+  keyRaw: string | null;
+  isQuotedKey: boolean;
+  /** Indent of the mapping key (seqIndent + dash prefix for seq items). */
+  keyIndent: number;
+  value: string;
+  isRunInline: boolean;
+  isBlockHeader: boolean;
+};
+
+function meaningful(l: LogicalLine): boolean {
+  return !l.isBlank && !l.isComment;
+}
+
 type JobBlock = {
   name: string;
   start: number;
   end: number;
-  /** Direct job-level `if:` value (4-space indent, before steps:), if any. */
+  /** Direct job-level `if:` value at the discovered job-key indent. */
   jobIf: string | null;
   /** Privileged write permissions granted at job level. */
   privileged: Set<string>;
@@ -181,132 +274,294 @@ export function checkFile(rel: string, content: string, errors: string[]): numbe
   let usesCount = 0;
   let sawTopPermissions = false;
 
-  const jobs: JobBlock[] = [];
-  let inJobs = false;
-  let current: JobBlock | null = null;
-  let inSteps = false;
-  let inPermissions = false;
-
-  const structural: { line: string; text: string; lineNo: number }[] = [];
-
-  const closeCurrent = (end: number) => {
-    if (current) current.end = end;
-  };
+  // --- Build logical lines -------------------------------------------------
+  // Block-scalar contents (any `key: |`/`key: >` header, including
+  // `- run: |`) and inline `run:` shell commands are shell text, not YAML
+  // structure, and are excluded from the structural checks below. The
+  // header line itself is kept so a job-level `if: |` is still recorded.
+  const logical: LogicalLine[] = [];
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trim();
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    const indent = indentOf(raw);
+    const hasTabIndent = raw.slice(0, indent).includes('\t');
+    const isBlank = trimmed === '';
     const isComment = trimmed.startsWith('#');
-
-    // Skip run: block scalars and inline run commands (shell, not YAML).
-    const runBlock = /^([ \t]*)run:[ \t]*[|>][+-]?[ \t]*(#.*)?$/.exec(line);
-    if (runBlock) {
-      const parentIndent = runBlock[1].length;
+    const base: LogicalLine = {
+      idx: logical.length,
+      lineNo: i + 1,
+      content: raw.slice(indent),
+      indent,
+      hasTabIndent,
+      trimmed,
+      isBlank,
+      isComment,
+      isSeq: false,
+      seqIndent: indent,
+      key: null,
+      keyRaw: null,
+      isQuotedKey: false,
+      keyIndent: indent,
+      value: '',
+      isRunInline: false,
+      isBlockHeader: false,
+    };
+    if (isBlank || isComment) {
+      logical.push(base);
+      continue;
+    }
+    let contentStart = indent;
+    let parsed: ParsedKey | null = null;
+    if (trimmed.startsWith('-') && (trimmed.length === 1 || trimmed[1] === ' ' || trimmed[1] === '\t')) {
+      base.isSeq = true;
+      base.seqIndent = indent;
+      let p = indent + 1;
+      while (p < raw.length && (raw[p] === ' ' || raw[p] === '\t')) p++;
+      contentStart = p;
+      base.keyIndent = p;
+    }
+    parsed = parseKeyAt(raw.slice(contentStart));
+    if (parsed) {
+      base.key = parsed.key;
+      base.keyRaw = parsed.rawKey;
+      base.isQuotedKey = parsed.quoted;
+      base.value = parsed.value;
+      if (!base.isSeq) base.keyIndent = indent;
+    }
+    base.isBlockHeader =
+      parsed !== null && /^[>|][+-]?$/.test(parsed.value.trim());
+    base.isRunInline =
+      parsed !== null && parsed.key === 'run' && parsed.value.trim() !== '' && !base.isBlockHeader;
+    logical.push(base);
+    if (base.isBlockHeader) {
+      const threshold = base.keyIndent;
       i++;
       while (i < lines.length) {
         const next = lines[i];
-        if (next.trim() !== '' && indentOf(next) <= parentIndent) {
+        if (next.trim() !== '') {
+          if (indentOf(next) > threshold) {
+            i++;
+            continue;
+          }
           i--;
           break;
         }
         i++;
       }
-      continue;
     }
-    if (/^[ \t]*run:[ \t]+\S/.test(line)) continue;
+  }
 
-    const clean = stripComment(stripExpressions(line));
+  // --- Per-line fail-closed checks -----------------------------------------
+  for (const l of logical) {
+    if (!meaningful(l) || l.isRunInline) continue;
+    const noExpr = stripExpressions(l.content);
+    const clean = stripTrailingComment(noExpr);
 
-    // YAML anchors / aliases / explicit tags (s-white separated).
+    if (l.hasTabIndent) {
+      errors.push(`${rel}:${l.lineNo}: tab indentation rejected: ${l.trimmed}`);
+    }
+    if (l.isQuotedKey) {
+      errors.push(
+        `${rel}:${l.lineNo}: quoted mapping key rejected: ${l.keyRaw ?? ''} (key "${l.key ?? ''}")`,
+      );
+    }
+    if (/(?:^|[ \t])<<[ \t]*:/.test(clean) || clean.startsWith('<<:')) {
+      errors.push(`${rel}:${l.lineNo}: YAML merge key rejected: ${l.trimmed}`);
+    }
     if (/(?:^|[ \t])&[A-Za-z_][A-Za-z0-9_-]*(?:[ \t]|$)/.test(clean)) {
-      errors.push(`${rel}:${i + 1}: YAML anchor rejected: ${trimmed}`);
+      errors.push(`${rel}:${l.lineNo}: YAML anchor rejected: ${l.trimmed}`);
     }
     if (/(?:^|[ \t])\*[A-Za-z_][A-Za-z0-9_-]*(?:[ \t]|$|,|\])/.test(clean)) {
-      errors.push(`${rel}:${i + 1}: YAML alias rejected: ${trimmed}`);
+      errors.push(`${rel}:${l.lineNo}: YAML alias rejected: ${l.trimmed}`);
     }
     if (/(?:^|[ \t])!(?:!|<)[A-Za-z][A-Za-z0-9_-]*/.test(clean) || /(?:^|[ \t])!![A-Za-z]/.test(clean)) {
-      errors.push(`${rel}:${i + 1}: YAML explicit tag rejected: ${trimmed}`);
+      errors.push(`${rel}:${l.lineNo}: YAML explicit tag rejected: ${l.trimmed}`);
     }
     // Flow mappings: any remaining { after stripping ${{ }} and the one
     // permitted empty mapping in `permissions: {}`.
-    const noPerm = clean.replace(/permissions:[ \t]*\{\}[ \t]*$/, '');
+    const noPerm = clean.replace(/permissions:[ \t]*\{[ \t]*\}[ \t]*$/, '');
     if (noPerm.includes('{') || noPerm.includes('}')) {
-      errors.push(`${rel}:${i + 1}: flow mapping rejected: ${trimmed}`);
+      errors.push(`${rel}:${l.lineNo}: flow mapping rejected: ${l.trimmed}`);
     }
+    // Flow sequences may hold plain scalars ([build]) but never objects.
+    for (const seg of clean.match(/\[[^\]]*\]/g) ?? []) {
+      const inner = seg.slice(1, -1);
+      if (inner.includes('{') || inner.includes('}') || /:[ \t]/.test(inner) || inner.trim().startsWith('- ')) {
+        errors.push(
+          `${rel}:${l.lineNo}: flow sequence containing object rejected: ${l.trimmed}`,
+        );
+      }
+    }
+    if (clean.includes('[') && !clean.includes(']')) {
+      errors.push(`${rel}:${l.lineNo}: unterminated flow sequence rejected: ${l.trimmed}`);
+    }
+    // Fail closed on anything that is not a mapping key, a sequence item,
+    // or a document marker.
+    const isDocMarker = l.trimmed === '---' || l.trimmed === '...';
+    if (!isDocMarker && l.key === null && !l.isSeq) {
+      errors.push(`${rel}:${l.lineNo}: unrecognized YAML syntax rejected: ${l.trimmed}`);
+    }
+  }
 
-    if (/^permissions:[ \t]*\{\}[ \t]*$/.test(line)) {
+  // --- Orphan / indentation validation -------------------------------------
+  // A deeper-indented key or sequence item may only follow an empty-valued
+  // key (its mapping parent) -- a key appearing deeper than a scalar-valued
+  // predecessor is not valid YAML structure and fails closed. This catches
+  // `permissions:`/`if:` lines smuggled under a scalar key at a stray indent.
+  {
+    type Prev = {
+      effIndent: number;
+      hasScalar: boolean;
+      isSeq: boolean;
+      isPlainKey: boolean;
+      lineNo: number;
+    };
+    let prev: Prev | null = null;
+    for (const l of logical) {
+      if (!meaningful(l)) continue;
+      if (l.trimmed === '---' || l.trimmed === '...') {
+        prev = null;
+        continue;
+      }
+      const effIndent = l.isSeq ? (l.key !== null ? l.keyIndent : l.seqIndent) : l.keyIndent;
+      const hasScalar = l.isSeq
+        ? l.key !== null
+          ? l.value.trim() !== ''
+          : l.trimmed.length > 1
+        : l.value.trim() !== '';
+      if (prev) {
+        if (effIndent > prev.effIndent && prev.hasScalar) {
+          errors.push(
+            `${rel}:${l.lineNo}: unrecognized indentation rejected (orphan mapping key after scalar value at line ${prev.lineNo}): ${l.trimmed}`,
+          );
+        } else if (
+          l.isSeq &&
+          prev.isPlainKey &&
+          prev.hasScalar &&
+          l.seqIndent >= prev.effIndent
+        ) {
+          errors.push(
+            `${rel}:${l.lineNo}: unrecognized indentation rejected (sequence item after scalar value at line ${prev.lineNo}): ${l.trimmed}`,
+          );
+        }
+      }
+      prev = {
+        effIndent,
+        hasScalar,
+        isSeq: l.isSeq,
+        isPlainKey: !l.isSeq && l.key !== null,
+        lineNo: l.lineNo,
+      };
+    }
+  }
+
+  // --- Top-level permissions: {} -------------------------------------------
+  for (const l of logical) {
+    if (!meaningful(l) || l.isSeq || l.indent !== 0 || l.key !== 'permissions') continue;
+    if (!l.isQuotedKey && /^\{[ \t]*\}$/.test(l.value.trim())) {
       sawTopPermissions = true;
-    } else if (/^permissions:/.test(line)) {
-      errors.push(`${rel}:${i + 1}: top-level permissions must be {}: ${trimmed}`);
+    } else {
+      errors.push(`${rel}:${l.lineNo}: top-level permissions must be {}: ${l.trimmed}`);
     }
+  }
 
-    structural.push({ line, text: clean, lineNo: i + 1 });
-
-    // --- Structural job parsing -------------------------------------------
-    // Job names: exactly 2-space indent under top-level `jobs:`.
-    // Direct job-level keys: exactly 4-space indent, before `steps:`.
-    // Comments never count.
-    if (!isComment && /^jobs:[ \t]*(#.*)?$/.test(line)) {
-      inJobs = true;
-      continue;
+  // --- Structural job parsing (dynamic indents) ----------------------------
+  const jobs: JobBlock[] = [];
+  const jobsLine = logical.find(
+    (l) => meaningful(l) && !l.isSeq && l.indent === 0 && l.key === 'jobs',
+  );
+  if (!jobsLine) {
+    errors.push(`${rel}: missing top-level jobs:`);
+  } else {
+    let jobsEnd = logical.length;
+    for (let i = jobsLine.idx + 1; i < logical.length; i++) {
+      const l = logical[i];
+      if (meaningful(l) && l.indent === 0) {
+        jobsEnd = i;
+        break;
+      }
     }
-    if (inJobs && !isComment && trimmed !== '') {
-      if (indentOf(line) === 0) {
-        closeCurrent(i);
+    // Job mapping indent: first non-empty, non-comment key indent > 0.
+    let jobIndent: number | null = null;
+    for (let i = jobsLine.idx + 1; i < jobsEnd; i++) {
+      const l = logical[i];
+      if (!meaningful(l)) continue;
+      if (l.isSeq || l.key === null) {
+        errors.push(`${rel}:${l.lineNo}: jobs must be a mapping of job names: ${l.trimmed}`);
+      } else {
+        jobIndent = l.indent;
+      }
+      break;
+    }
+    if (jobIndent === null) {
+      errors.push(`${rel}: jobs: must declare at least one job`);
+    } else {
+      const seenJobNames = new Set<string>();
+      let current: JobBlock | null = null;
+      let currentLines: LogicalLine[] = [];
+      const finishJob = (endIdx: number) => {
+        if (!current) return;
+        current.end = endIdx;
+        analyzeJob(current, currentLines, jobIndent, rel, errors);
         current = null;
-        inJobs = false;
-        inSteps = false;
-        inPermissions = false;
-      } else if (indentOf(line) === 2) {
-        const jobMatch = /^  ([A-Za-z0-9_-]+):[ \t]*(#.*)?$/.exec(line);
-        if (jobMatch) {
-          closeCurrent(i);
+        currentLines = [];
+      };
+      for (let i = jobsLine.idx + 1; i < jobsEnd; i++) {
+        const l = logical[i];
+        if (!meaningful(l)) {
+          if (current) currentLines.push(l);
+          continue;
+        }
+        if (l.indent < jobIndent) {
+          errors.push(
+            `${rel}:${l.lineNo}: ambiguous indentation in jobs (indent ${l.indent} < job indent ${jobIndent}) rejected: ${l.trimmed}`,
+          );
+          if (current) currentLines.push(l);
+          continue;
+        }
+        if (l.indent === jobIndent) {
+          if (l.isSeq || l.key === null) {
+            errors.push(
+              `${rel}:${l.lineNo}: job entry must be a mapping key at job indent: ${l.trimmed}`,
+            );
+            if (current) currentLines.push(l);
+            continue;
+          }
+          finishJob(i);
+          if (seenJobNames.has(l.key)) {
+            errors.push(`${rel}:${l.lineNo}: duplicate job name rejected: ${l.key}`);
+          }
+          seenJobNames.add(l.key);
           current = {
-            name: jobMatch[1],
+            name: l.key,
             start: i,
-            end: lines.length,
+            end: jobsEnd,
             jobIf: null,
             privileged: new Set<string>(),
             cacheRefs: [],
           };
           jobs.push(current);
-          inSteps = false;
-          inPermissions = false;
+          continue;
         }
-      } else if (current && !inSteps && indentOf(line) === 4) {
-        const keyMatch = /^    ([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
-        if (keyMatch) {
-          const key = keyMatch[1];
-          const value = keyMatch[2] ?? '';
-          if (key === 'steps') {
-            inSteps = true;
-            inPermissions = false;
-          } else {
-            if (key === 'if') current.jobIf = value;
-            inPermissions = key === 'permissions';
-          }
-        }
-      } else if (current && !inSteps && inPermissions && indentOf(line) >= 6) {
-        const permMatch = /^[ \t]+([A-Za-z0-9_-]+):[ \t]*([^ \t#]+)[ \t]*(#.*)?$/.exec(line);
-        if (permMatch && PRIVILEGED_PERMISSIONS.includes(permMatch[1]) && permMatch[2] === 'write') {
-          current.privileged.add(permMatch[1]);
+        if (current) currentLines.push(l);
+        else {
+          errors.push(`${rel}:${l.lineNo}: content before first job rejected: ${l.trimmed}`);
         }
       }
+      finishJob(jobsEnd);
     }
   }
-  closeCurrent(lines.length);
 
   if (!sawTopPermissions) {
     errors.push(`${rel}: missing top-level permissions: {}`);
   }
 
   // uses: pinning + checkout persist-credentials + cache attribution.
-  for (let i = 0; i < structural.length; i++) {
-    const { line, text, lineNo } = structural[i];
-    const usesMatch = /^[ \t]*-?[ \t]*uses:[ \t]*([^ \t#]+)/.exec(text);
-    if (!usesMatch) continue;
+  for (const l of logical) {
+    if (!meaningful(l) || l.isRunInline || l.key !== 'uses') continue;
     usesCount++;
-    const ref = usesMatch[1];
+    const ref = l.value.trim().split(/[ \t]+/)[0] ?? '';
     const isLocal = ref.startsWith('./.github/actions/');
     if (!isLocal) {
       const at = ref.lastIndexOf('@');
@@ -314,30 +569,30 @@ export function checkFile(rel: string, content: string, errors: string[]): numbe
       const pathPart = at === -1 ? ref : ref.slice(0, at);
       if (at === -1 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]+$/.test(pathPart) || !SHA40.test(sha)) {
         errors.push(
-          `${rel}:${lineNo}: uses must be pinned to a 40-char lowercase hex SHA (or local ./.github/actions/...): ${ref}`,
+          `${rel}:${l.lineNo}: uses must be pinned to a 40-char lowercase hex SHA (or local ./.github/actions/...): ${ref}`,
         );
       }
     }
     if (ref.startsWith('Swatinem/rust-cache@') || ref.startsWith('actions/cache@')) {
-      const idx = lineNo - 1;
-      const owner = jobs.find((j) => idx >= j.start && idx < j.end);
+      const owner = jobs.find((j) => l.idx >= j.start && l.idx < j.end);
       if (owner) owner.cacheRefs.push(ref);
     }
     if (ref.startsWith('actions/checkout@')) {
-      const stepIndent = indentOf(line);
+      const stepIndent = l.isSeq ? l.seqIndent : l.keyIndent;
       let found = false;
-      for (let j = i + 1; j < structural.length; j++) {
-        const ahead = structural[j].line;
-        if (ahead.trim() === '') continue;
-        if (indentOf(ahead) <= stepIndent && /^[ \t]*-?[ \t]*\S/.test(ahead)) break;
-        if (/^[ \t]+persist-credentials:[ \t]*false[ \t]*$/.test(ahead)) {
+      for (let j = l.idx + 1; j < logical.length; j++) {
+        const ahead = logical[j];
+        if (!meaningful(ahead)) continue;
+        if (ahead.isSeq && ahead.seqIndent <= stepIndent) break;
+        if (!ahead.isSeq && ahead.keyIndent <= stepIndent) break;
+        if (ahead.key === 'persist-credentials' && ahead.value.trim() === 'false') {
           found = true;
           break;
         }
       }
       if (!found) {
         errors.push(
-          `${rel}:${lineNo}: actions/checkout must set persist-credentials: false`,
+          `${rel}:${l.lineNo}: actions/checkout must set persist-credentials: false`,
         );
       }
     }
@@ -370,6 +625,152 @@ export function checkFile(rel: string, content: string, errors: string[]): numbe
   }
 
   return usesCount;
+}
+
+/**
+ * Scan one job block at its dynamically discovered job-key indent.
+ * Every line at that indent across the whole block (before AND after
+ * `steps:`) is a job-level property; `permissions:` mappings nested under
+ * them are collected at their own discovered indent.
+ */
+function analyzeJob(
+  job: JobBlock,
+  blockLines: LogicalLine[],
+  jobIndent: number,
+  rel: string,
+  errors: string[],
+): void {
+  let jobKeyIndent: number | null = null;
+  for (const l of blockLines) {
+    if (!meaningful(l)) continue;
+    if (l.isSeq || l.key === null) {
+      errors.push(
+        `${rel}:${l.lineNo}: job "${job.name}" must be a mapping of properties: ${l.trimmed}`,
+      );
+      return;
+    }
+    jobKeyIndent = l.keyIndent;
+    break;
+  }
+  if (jobKeyIndent === null) {
+    errors.push(`${rel}: job "${job.name}" must declare job-level properties`);
+    return;
+  }
+  const seenKeys = new Set<string>();
+  let inPermissions = false;
+  let permIndent: number | null = null;
+  let sawSteps = false;
+  let stepKeyIndent: number | null = null;
+
+  for (const l of blockLines) {
+    if (!meaningful(l)) continue;
+    const isJobLevelKey = !l.isSeq && l.key !== null && l.keyIndent === jobKeyIndent;
+    if (
+      !l.isSeq &&
+      l.key !== null &&
+      l.keyIndent > jobIndent &&
+      l.keyIndent < jobKeyIndent
+    ) {
+      errors.push(
+        `${rel}:${l.lineNo}: job "${job.name}" ambiguous indentation between job indent and job-level key indent rejected: ${l.trimmed}`,
+      );
+    }
+
+    // A `permissions:` key anywhere in a job other than at job level is a
+    // smuggled grant: fail closed instead of ignoring it.
+    if (!l.isSeq && l.key === 'permissions' && !isJobLevelKey) {
+      errors.push(
+        `${rel}:${l.lineNo}: job "${job.name}" permissions: must be a direct job-level key: ${l.trimmed}`,
+      );
+    }
+
+    // An `if:` key is only legitimate at job level or as a direct step key
+    // inside a `steps:` sequence item; anything else fails closed.
+    if (!l.isSeq && l.key === 'if' && !isJobLevelKey) {
+      const isStepKey = sawSteps && stepKeyIndent !== null && l.keyIndent === stepKeyIndent;
+      if (!isStepKey) {
+        errors.push(
+          `${rel}:${l.lineNo}: job "${job.name}" misplaced if: rejected (only job-level or step-level if: is recognized): ${l.trimmed}`,
+        );
+      }
+    }
+
+    if (isJobLevelKey && l.key !== null) {
+      if (seenKeys.has(l.key)) {
+        errors.push(
+          `${rel}:${l.lineNo}: job "${job.name}" duplicate job-level key rejected: ${l.key}`,
+        );
+      }
+      seenKeys.add(l.key);
+      if (l.key === 'steps') {
+        sawSteps = true;
+        inPermissions = false;
+        stepKeyIndent = null;
+      } else if (l.key === 'if') {
+        job.jobIf = l.value;
+        if (/^[>|]/.test(l.value.trim())) {
+          errors.push(
+            `${rel}:${l.lineNo}: job "${job.name}" job-level if: block scalar rejected: ${l.trimmed}`,
+          );
+        }
+        inPermissions = false;
+      } else if (l.key === 'permissions') {
+        inPermissions = true;
+        permIndent = null;
+        const v = unquoteScalar(l.value);
+        if (v === 'write-all') {
+          for (const p of PRIVILEGED_PERMISSIONS) job.privileged.add(p);
+        } else if (v !== '' && v !== 'read-all' && !/^\{[ \t]*\}$/.test(v)) {
+          errors.push(
+            `${rel}:${l.lineNo}: job "${job.name}" permissions: value rejected (use a mapping, {{}}, read-all, or write-all): ${l.trimmed}`,
+          );
+        }
+      } else {
+        inPermissions = false;
+      }
+      continue;
+    }
+
+    if (l.isSeq) {
+      if (sawSteps) {
+        stepKeyIndent = l.key !== null ? l.keyIndent : null;
+      }
+      if (inPermissions) {
+        errors.push(
+          `${rel}:${l.lineNo}: job "${job.name}" permissions: must be a mapping, not a sequence: ${l.trimmed}`,
+        );
+      }
+      continue;
+    }
+
+    if (l.key === null) continue; // already reported as unrecognized syntax
+
+    if (inPermissions && l.keyIndent > jobKeyIndent) {
+      if (permIndent === null) {
+        permIndent = l.keyIndent;
+      }
+      if (l.keyIndent !== permIndent) {
+        errors.push(
+          `${rel}:${l.lineNo}: job "${job.name}" permissions: ambiguous/mixed indentation rejected: ${l.trimmed}`,
+        );
+        continue;
+      }
+      const v = unquoteScalar(l.value);
+      if (PRIVILEGED_PERMISSIONS.includes(l.key) && v === 'write') {
+        job.privileged.add(l.key);
+      }
+      continue;
+    }
+
+    // Fail closed on a privileged write grant smuggled at any other indent
+    // inside the job: treat the job as privileged so the guard is required.
+    if (PRIVILEGED_PERMISSIONS.includes(l.key) && unquoteScalar(l.value) === 'write') {
+      job.privileged.add(l.key);
+      errors.push(
+        `${rel}:${l.lineNo}: job "${job.name}" privileged permission write outside a job-level permissions: mapping rejected: ${l.trimmed}`,
+      );
+    }
+  }
 }
 
 function main(): number {

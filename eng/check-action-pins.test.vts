@@ -279,6 +279,211 @@ function main(): void {
         'zero-cache',
       );
     }
+    // --- Adversarial valid-YAML bypass attempts ---------------------------
+    // Alternate indentation: 4-space job names / 8-space keys granting an
+    // unguarded privileged permission must fail (never assume 2/4 spaces).
+    expectFail(
+      'alternate 4-space job indent with contents: write fails',
+      header(true) +
+        [
+          '    worker:',
+          '        runs-on: linux-amd64',
+          '        permissions:',
+          '            contents: write',
+          '        steps:',
+          `            - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '              with:',
+          '                persist-credentials: false',
+          '            - run: echo ok',
+          '',
+        ].join('\n'),
+      'job "worker"',
+    );
+
+    // Alternate indentation: 1-space job names / 3-space keys.
+    expectFail(
+      'alternate 1-space job indent with contents: write fails',
+      header(true) +
+        [
+          ' worker:',
+          '   runs-on: linux-amd64',
+          '   permissions:',
+          '    contents: write',
+          '   steps:',
+          `    - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '      with:',
+          '        persist-credentials: false',
+          '    - run: echo ok',
+          '',
+        ].join('\n'),
+      'job "worker"',
+    );
+
+    // Passing: alternate indentation with a valid guard is accepted (the
+    // indents are discovered dynamically, not hard-coded).
+    expectPass(
+      'alternate indentation with valid guard passes',
+      header(true) +
+        [
+          '    publish-release:',
+          '        runs-on: linux-amd64',
+          `        if: ${GUARD}`,
+          '        permissions:',
+          '            contents: write',
+          '        steps:',
+          `            - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '              with:',
+          '                persist-credentials: false',
+          '',
+        ].join('\n'),
+    );
+
+    // Job-level permissions: placed AFTER steps: must still be detected.
+    expectFail(
+      'permissions after steps without guard fails',
+      header(true) +
+        [
+          '  worker:',
+          '    runs-on: linux-amd64',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '      - run: echo ok',
+          '    permissions:',
+          '      contents: write',
+          '',
+        ].join('\n'),
+      'job "worker"',
+    );
+
+    // Job-level if: placed AFTER steps: with a `|| true` bypass must fail.
+    expectFail(
+      'if after steps with || true fails',
+      header(true) +
+        [
+          '  release:',
+          '    runs-on: linux-amd64',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          `    if: ${GUARD} || true`,
+          '',
+        ].join('\n'),
+      '||',
+    );
+
+    // Passing: a valid guard placed AFTER steps: satisfies a guarded job.
+    expectPass(
+      'valid guard after steps passes',
+      header(true) +
+        [
+          '  publish-release:',
+          '    runs-on: linux-amd64',
+          '    permissions:',
+          '      contents: write',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '      - run: echo ok',
+          `    if: ${GUARD}`,
+          '',
+        ].join('\n'),
+    );
+
+    // Quoted structural keys are rejected however they are quoted.
+    expectFail(
+      'double-quoted "uses": unpinned fails',
+      header(true) +
+        plainJob('test').replace(
+          `- uses: actions/checkout@${CHECKOUT_SHA}`,
+          '- "uses": actions/checkout@v7',
+        ),
+      'quoted mapping key',
+    );
+    expectFail(
+      "single-quoted 'uses': unpinned fails",
+      header(true) +
+        plainJob('test').replace(
+          `- uses: actions/checkout@${CHECKOUT_SHA}`,
+          `- 'uses': actions/checkout@v7`,
+        ),
+      'quoted mapping key',
+    );
+    expectFail(
+      'double-quoted "permissions": obfuscation fails',
+      header(true) +
+        [
+          '  worker:',
+          '    runs-on: linux-amd64',
+          '    "permissions":',
+          '      contents: write',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      'quoted mapping key',
+    );
+    expectFail(
+      "single-quoted 'if': obfuscation fails",
+      header(true) +
+        [
+          '  release:',
+          '    runs-on: linux-amd64',
+          `    'if': ${GUARD}`,
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      'quoted mapping key',
+    );
+    expectFail(
+      'double-quoted "contents": under permissions fails',
+      header(true) +
+        [
+          '  worker:',
+          '    runs-on: linux-amd64',
+          '    permissions:',
+          '      "contents": write',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      'quoted mapping key',
+    );
+
+    // Multi-line block-scalar if: on a guarded job is rejected.
+    expectFail(
+      'multi-line if: | bypass on guarded job fails',
+      header(true) +
+        [
+          '  release:',
+          '    runs-on: linux-amd64',
+          '    if: |',
+          `      ${GUARD} || true`,
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      'block scalar',
+    );
+
+    // Flow sequence containing an object is rejected.
+    expectFail(
+      'flow sequence containing object fails',
+      header(true) + plainJob('test', '', '    needs: [{job: build}]'),
+      'flow',
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -30,7 +30,8 @@ env:
 jobs:
   supply-chain:
     # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
-    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
+    # Windows/macOS validation is mandatory via SSH targets: see eng/README.md
+    # (never queue macos-latest/windows-latest here; they queue forever).
     runs-on: linux-amd64
     timeout-minutes: 15
     permissions:
@@ -104,15 +105,23 @@ jobs:
           set -euo pipefail
           BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
           mkdir -p "$BIN_DIR"
+          export PATH="$BIN_DIR:$PATH"
           echo "$BIN_DIR" >> "$GITHUB_PATH"
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          if ! command -v vjs >/dev/null 2>&1 || [ "$(vjs --version)" != "vjs 0.0.0-alpha.18" ]; then
+          VJS_ARCHIVE_SHA256="1a6c0479d94d725e0ae0121340fef9ecd63004950396664b1073a41d149f8ca7"
+          VJS_BIN_SHA256="54dceb5c1c9cfe62bb8f64fd611f6efc37909f98a3b07ee36b870d2bee251bce"
+          if [ -f "$BIN_DIR/vjs" ] && echo "${VJS_BIN_SHA256}  ${BIN_DIR}/vjs" | sha256sum -c - >/dev/null 2>&1; then
+            echo "reusing checksum-verified $BIN_DIR/vjs"
+          else
             curl -fsSL -o "$TMP_DIR/vjs.tar.gz" "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.18/vjs-v0.0.0-alpha.18-linux-amd64.tar.gz"
-            echo "1a6c0479d94d725e0ae0121340fef9ecd63004950396664b1073a41d149f8ca7  $TMP_DIR/vjs.tar.gz" | sha256sum -c -
+            echo "${VJS_ARCHIVE_SHA256}  $TMP_DIR/vjs.tar.gz" | sha256sum -c -
             tar -xzf "$TMP_DIR/vjs.tar.gz" -C "$TMP_DIR"
             install -m 0755 "$TMP_DIR/vjs" "$BIN_DIR/vjs"
+            echo "${VJS_BIN_SHA256}  ${BIN_DIR}/vjs" | sha256sum -c -
+            chmod +x "$BIN_DIR/vjs"
           fi
+          export PATH="$BIN_DIR:$PATH"
           curl -fsSL -o "$TMP_DIR/actionlint.tar.gz" "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $TMP_DIR/actionlint.tar.gz" | sha256sum -c -
           tar -xzf "$TMP_DIR/actionlint.tar.gz" -C "$TMP_DIR" actionlint
@@ -121,7 +130,8 @@ jobs:
           echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  $TMP_DIR/zizmor.tar.gz" | sha256sum -c -
           tar -xzf "$TMP_DIR/zizmor.tar.gz" -C "$TMP_DIR" zizmor
           install -m 0755 "$TMP_DIR/zizmor" "$BIN_DIR/zizmor"
-          vjs --version
+          export PATH="$BIN_DIR:$PATH"
+          "$BIN_DIR/vjs" --version
           "$BIN_DIR/actionlint" --version
           "$BIN_DIR/zizmor" --version
       - name: Check workflow pins and lint workflows
