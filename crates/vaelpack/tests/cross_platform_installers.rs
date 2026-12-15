@@ -942,6 +942,88 @@ function Unused-HttpTransport",
 }
 
 #[cfg(any(unix, windows))]
+fn ps_single_quote(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
+#[cfg(any(unix, windows))]
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        encoded.push(char::from(ALPHABET[((triple >> 18) & 0x3f) as usize]));
+        encoded.push(char::from(ALPHABET[((triple >> 12) & 0x3f) as usize]));
+        if chunk.len() > 1 {
+            encoded.push(char::from(ALPHABET[((triple >> 6) & 0x3f) as usize]));
+        } else {
+            encoded.push('=');
+        }
+        if chunk.len() > 2 {
+            encoded.push(char::from(ALPHABET[(triple & 0x3f) as usize]));
+        } else {
+            encoded.push('=');
+        }
+    }
+    encoded
+}
+
+#[cfg(any(unix, windows))]
+fn ps_encoded_command(script: &str) -> String {
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    base64_encode(&bytes)
+}
+
+#[cfg(any(unix, windows))]
+fn ps_read_tar_lines_rejects_uninterrupted_line(root: &Path, release: &str, interpreter: &str) {
+    let end = release
+        .find("function Read-TarPayload")
+        .expect("release.ps1 must define Read-TarPayload after Read-TarLines");
+    // Emit 16 MiB of 'a' with zero newlines, proving the byte cap kills a
+    // producer stuck mid-line instead of waiting for [IO.StreamReader] ReadLine.
+    let child = concat!(
+        "$out=[Console]::OpenStandardOutput();",
+        "$buf=[byte[]]::new(65536);",
+        "for($i=0;$i -lt $buf.Length;$i++){$buf[$i]=97};",
+        "try{",
+        "for($i=0;$i -lt 256;$i++){$out.Write($buf,0,$buf.Length);$out.Flush()}",
+        "}catch{}"
+    );
+    let stage = root.join("read-tar-lines-stage");
+    fs::create_dir_all(&stage).unwrap();
+    let script = format!(
+        "{}\n\
+         $Stage = '{}'\n\
+         $Encoded = '{}'\n\
+         try {{\n\
+             Read-TarLines '{}' $Stage ('-NoProfile -EncodedCommand ' + $Encoded) | Out-Null\n\
+         }} catch {{\n\
+             if ($_.Exception.Message -notlike '*Archive listing exceeds size limit*') {{ throw }}\n\
+             Write-Output 'Rejected uninterrupted oversized line'\n\
+             exit 0\n\
+         }}\n\
+         throw 'Read-TarLines did not reject uninterrupted oversized line'\n",
+        &release[..end],
+        ps_single_quote(&stage.to_string_lossy()),
+        ps_encoded_command(child),
+        ps_single_quote(interpreter),
+    );
+    fs::write(root.join("read-tar-lines.ps1"), script).unwrap();
+    let output = expect_ok(
+        ps(root, interpreter, "read-tar-lines.ps1")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        output.contains("Rejected uninterrupted oversized line"),
+        "{output}"
+    );
+}
+
+#[cfg(any(unix, windows))]
 fn ps_release_rejects_tar_listing_bomb(root: &Path, interpreter: &str) {
     let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
     let mocked = release.replace(
@@ -950,6 +1032,7 @@ fn ps_release_rejects_tar_listing_bomb(root: &Path, interpreter: &str) {
     );
     assert_ne!(mocked, release);
     fs::write(root.join("release-listing-bomb.ps1"), &mocked).unwrap();
+    ps_read_tar_lines_rejects_uninterrupted_line(root, &release, interpreter);
     let assets = root.join("listing-bomb-assets");
     fs::create_dir(&assets).unwrap();
     let archive_name = "my-app-1.2.3-linux-amd64-glibc.tar.gz";
@@ -980,16 +1063,38 @@ fn ps_release_rejects_tar_listing_bomb(root: &Path, interpreter: &str) {
         )
         .unwrap();
     };
-    // A single PAX long-path entry expands to one listing line far larger
-    // than 4 MiB while the gzip archive itself is only a few KiB.
-    write_pax_long_path_tar_gz(&archive, 4_600_000);
+    // Five 1,000,000-byte PAX paths stay under bsdtar's 1 MiB per-special-header
+    // limit while totalling ~5 MiB of listing, tripping the 4 MiB byte cap on
+    // every tar implementation.
+    write_pax_long_path_tar_gz(&archive, 5, 1_000_000);
     write_manifest();
-    let dest = root.join("listing-bomb-pax-dest");
+    let dest = root.join("listing-bomb-multi-pax-dest");
     expect_error(
         &run(&dest).output().unwrap(),
         "Archive listing exceeds size limit",
     );
     assert!(!dest.exists());
+    // A single 4.6 MiB PAX long-path entry: GNU tar streams the oversized line
+    // and trips the 4 MiB cap; bsdtar 3.8.9 rejects the >1 MiB special header
+    // itself before listing. Both must fail closed.
+    write_pax_long_path_tar_gz(&archive, 1, 4_600_000);
+    write_manifest();
+    let dest = root.join("listing-bomb-pax-dest");
+    let output = run(&dest).output().unwrap();
+    assert!(!output.status.success());
+    assert!(!dest.exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    #[cfg(target_os = "linux")]
+    assert!(
+        stderr.contains("Archive listing exceeds size limit"),
+        "stderr: {stderr}"
+    );
+    #[cfg(not(target_os = "linux"))]
+    assert!(
+        stderr.contains("Archive listing exceeds size limit")
+            || stderr.contains("Cannot list archive"),
+        "stderr: {stderr}"
+    );
     // Exact entry-count boundary: 9,999 empty files plus the real executable
     // is 10,000 entries and must install. 10,001 entries must be rejected.
     write_tar_gz_named_entries(&archive, 9_999, 0);
@@ -1135,34 +1240,40 @@ function Get-RealInstallItem",
 }
 
 #[cfg(any(unix, windows))]
-fn write_pax_long_path_tar_gz(path: &Path, path_len: usize) {
+fn write_pax_long_path_tar_gz(path: &Path, entry_count: u32, path_len: usize) {
     let file = fs::File::create(path).unwrap();
     let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(gzip);
-    let long_path = "a".repeat(path_len);
-    let mut record_len = long_path.len() + 7;
-    loop {
-        let total = long_path.len() + 7 + record_len.to_string().len();
-        if total == record_len {
-            break;
+    for index in 0..entry_count {
+        let prefix = format!("{index:05}");
+        assert!(path_len >= prefix.len());
+        let long_path = format!("{prefix}{}", "a".repeat(path_len - prefix.len()));
+        let mut record_len = long_path.len() + 7;
+        loop {
+            let total = long_path.len() + 7 + record_len.to_string().len();
+            if total == record_len {
+                break;
+            }
+            record_len = total;
         }
-        record_len = total;
+        let record = format!("{record_len} path={long_path}\n");
+        assert_eq!(record.len(), record_len);
+        let mut pax_header = tar::Header::new_ustar();
+        pax_header.set_entry_type(tar::EntryType::XHeader);
+        pax_header.set_mode(0o644);
+        pax_header.set_size(u64::try_from(record.len()).unwrap());
+        pax_header
+            .set_path(format!("PaxHeaders/my-app-{index:05}"))
+            .unwrap();
+        pax_header.set_cksum();
+        builder.append(&pax_header, record.as_bytes()).unwrap();
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(0);
+        header.set_path(format!("my-app-{index:05}")).unwrap();
+        header.set_cksum();
+        builder.append(&header, std::io::empty()).unwrap();
     }
-    let record = format!("{record_len} path={long_path}\n");
-    assert_eq!(record.len(), record_len);
-    let mut pax_header = tar::Header::new_ustar();
-    pax_header.set_entry_type(tar::EntryType::XHeader);
-    pax_header.set_mode(0o644);
-    pax_header.set_size(u64::try_from(record.len()).unwrap());
-    pax_header.set_path("PaxHeaders/my-app").unwrap();
-    pax_header.set_cksum();
-    builder.append(&pax_header, record.as_bytes()).unwrap();
-    let mut header = tar::Header::new_ustar();
-    header.set_mode(0o644);
-    header.set_size(0);
-    header.set_path("my-app").unwrap();
-    header.set_cksum();
-    builder.append(&header, std::io::empty()).unwrap();
     builder.into_inner().unwrap().finish().unwrap();
 }
 
