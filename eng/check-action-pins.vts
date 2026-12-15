@@ -8,8 +8,15 @@
  *   40-character lowercase hex commit SHA,
  * - top-level `permissions: {}` is declared,
  * - every actions/checkout step sets `persist-credentials: false`,
- * - publish jobs (name contains "publish" or block grants contents: write)
- *   require `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`,
+ * - every guarded job (name matches version/audit/publish/release as a
+ *   `-`/`_`-delimited segment, or grants contents/id-token/attestations/
+ *   packages `write` at job level) carries a direct job-level `if:` (4-space
+ *   indent, before `steps:`, never from comments or step conditions) whose
+ *   top-level `&&` clauses include BOTH
+ *   `github.event_name == 'push'` AND `startsWith(github.ref, 'refs/tags/v')`
+ *   with no top-level `||` disjunction,
+ * - privileged jobs (any of the write permissions above) reference neither
+ *   Swatinem/rust-cache nor actions/cache,
  * - YAML anchors, aliases, explicit tags, and flow mappings are rejected
  *   (outside `run:` block scalars; GitHub ${{ }} expressions are stripped).
  *
@@ -35,6 +42,8 @@ const readTextFileSync = vaelFs.readTextFileSync;
 const SHA40 = /^[0-9a-f]{40}$/;
 const GUARD_EVENT = "github.event_name == 'push'";
 const GUARD_TAG = "startsWith(github.ref, 'refs/tags/v')";
+const GUARDED_NAME = /(?:^|[-_])(version|audit|publish|release)(?:$|[-_])/i;
+const PRIVILEGED_PERMISSIONS = ['contents', 'id-token', 'attestations', 'packages'];
 
 function indentOf(line: string): number {
   let n = 0;
@@ -51,22 +60,143 @@ function stripComment(line: string): string {
   return idx === -1 ? line : line.slice(0, idx);
 }
 
-function checkFile(rel: string, content: string, errors: string[]): number {
+/** Strip a trailing ` # ...` comment that is outside single/double quotes. */
+function stripTrailingComment(value: string): string {
+  let quote: string | null = null;
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && i > 0 && (value[i - 1] === ' ' || value[i - 1] === '\t')) {
+      return value.slice(0, i).replace(/[ \t]+$/, '');
+    }
+  }
+  return value;
+}
+
+/** Split on a top-level operator (outside parentheses and quotes). */
+function splitTopLevel(expr: string, op: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth++;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (depth === 0 && expr.startsWith(op, i)) {
+      parts.push(expr.slice(start, i));
+      i += op.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start));
+  return parts;
+}
+
+function hasTopLevelOperator(expr: string, op: string): boolean {
+  return splitTopLevel(expr, op).length > 1;
+}
+
+function stripOuterParens(s: string): string {
+  let out = s.trim();
+  while (out.startsWith('(') && out.endsWith(')')) {
+    let depth = 0;
+    let quote: string | null = null;
+    let wraps = true;
+    for (let i = 0; i < out.length; i++) {
+      const ch = out[i];
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') quote = ch;
+      else if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0 && i !== out.length - 1) {
+          wraps = false;
+          break;
+        }
+      }
+    }
+    if (!wraps || depth !== 0) break;
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function normalizeClause(s: string): string {
+  return stripOuterParens(s).replace(/[ \t]+/g, '');
+}
+
+/**
+ * Validate a guarded job's direct job-level `if:` value.
+ * Returns an error string, or null when the guard is exactly enforced.
+ */
+function guardError(rawValue: string): string | null {
+  let expr = stripTrailingComment(rawValue).trim();
+  if (expr.startsWith('${{') && expr.endsWith('}}')) {
+    expr = expr.slice(3, -2).trim();
+  }
+  if (hasTopLevelOperator(expr, '||')) {
+    return 'top-level || disjunction bypasses the tag-push guard';
+  }
+  const clauses = splitTopLevel(expr, '&&').map(normalizeClause);
+  const wantEvent = GUARD_EVENT.replace(/[ \t]+/g, '');
+  const wantTag = GUARD_TAG.replace(/[ \t]+/g, '');
+  if (!clauses.includes(wantEvent)) return `missing required clause: ${GUARD_EVENT}`;
+  if (!clauses.includes(wantTag)) return `missing required clause: ${GUARD_TAG}`;
+  return null;
+}
+
+type JobBlock = {
+  name: string;
+  start: number;
+  end: number;
+  /** Direct job-level `if:` value (4-space indent, before steps:), if any. */
+  jobIf: string | null;
+  /** Privileged write permissions granted at job level. */
+  privileged: Set<string>;
+  /** Cache action refs seen in this job's steps. */
+  cacheRefs: string[];
+};
+
+export function checkFile(rel: string, content: string, errors: string[]): number {
   const lines = content.split(/\r\n|[\r\n]/);
   let usesCount = 0;
   let sawTopPermissions = false;
 
-  // Job tracking: job names sit at two-space indent under top-level `jobs:`.
-  type JobBlock = { name: string; start: number; end: number };
   const jobs: JobBlock[] = [];
   let inJobs = false;
   let current: JobBlock | null = null;
+  let inSteps = false;
+  let inPermissions = false;
 
   const structural: { line: string; text: string; lineNo: number }[] = [];
+
+  const closeCurrent = (end: number) => {
+    if (current) current.end = end;
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
+    const isComment = trimmed.startsWith('#');
 
     // Skip run: block scalars and inline run commands (shell, not YAML).
     const runBlock = /^([ \t]*)run:[ \t]*[|>][+-]?[ \t]*(#.*)?$/.exec(line);
@@ -112,30 +242,65 @@ function checkFile(rel: string, content: string, errors: string[]): number {
 
     structural.push({ line, text: clean, lineNo: i + 1 });
 
-    if (/^jobs:[ \t]*$/.test(line)) {
+    // --- Structural job parsing -------------------------------------------
+    // Job names: exactly 2-space indent under top-level `jobs:`.
+    // Direct job-level keys: exactly 4-space indent, before `steps:`.
+    // Comments never count.
+    if (!isComment && /^jobs:[ \t]*(#.*)?$/.test(line)) {
       inJobs = true;
       continue;
     }
-    if (inJobs) {
-      const jobMatch = /^([ \t][ \t][A-Za-z0-9_-]+):[ \t]*$/.exec(line);
-      if (indentOf(line) === 0 && trimmed !== '') {
-        if (current) current.end = i;
+    if (inJobs && !isComment && trimmed !== '') {
+      if (indentOf(line) === 0) {
+        closeCurrent(i);
         current = null;
         inJobs = false;
-      } else if (jobMatch) {
-        if (current) current.end = i;
-        current = { name: jobMatch[1].trim(), start: i, end: lines.length };
-        jobs.push(current);
+        inSteps = false;
+        inPermissions = false;
+      } else if (indentOf(line) === 2) {
+        const jobMatch = /^  ([A-Za-z0-9_-]+):[ \t]*(#.*)?$/.exec(line);
+        if (jobMatch) {
+          closeCurrent(i);
+          current = {
+            name: jobMatch[1],
+            start: i,
+            end: lines.length,
+            jobIf: null,
+            privileged: new Set<string>(),
+            cacheRefs: [],
+          };
+          jobs.push(current);
+          inSteps = false;
+          inPermissions = false;
+        }
+      } else if (current && !inSteps && indentOf(line) === 4) {
+        const keyMatch = /^    ([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
+        if (keyMatch) {
+          const key = keyMatch[1];
+          const value = keyMatch[2] ?? '';
+          if (key === 'steps') {
+            inSteps = true;
+            inPermissions = false;
+          } else {
+            if (key === 'if') current.jobIf = value;
+            inPermissions = key === 'permissions';
+          }
+        }
+      } else if (current && !inSteps && inPermissions && indentOf(line) >= 6) {
+        const permMatch = /^[ \t]+([A-Za-z0-9_-]+):[ \t]*([^ \t#]+)[ \t]*(#.*)?$/.exec(line);
+        if (permMatch && PRIVILEGED_PERMISSIONS.includes(permMatch[1]) && permMatch[2] === 'write') {
+          current.privileged.add(permMatch[1]);
+        }
       }
     }
   }
-  if (current) current.end = lines.length;
+  closeCurrent(lines.length);
 
   if (!sawTopPermissions) {
     errors.push(`${rel}: missing top-level permissions: {}`);
   }
 
-  // uses: pinning + checkout persist-credentials.
+  // uses: pinning + checkout persist-credentials + cache attribution.
   for (let i = 0; i < structural.length; i++) {
     const { line, text, lineNo } = structural[i];
     const usesMatch = /^[ \t]*-?[ \t]*uses:[ \t]*([^ \t#]+)/.exec(text);
@@ -152,6 +317,11 @@ function checkFile(rel: string, content: string, errors: string[]): number {
           `${rel}:${lineNo}: uses must be pinned to a 40-char lowercase hex SHA (or local ./.github/actions/...): ${ref}`,
         );
       }
+    }
+    if (ref.startsWith('Swatinem/rust-cache@') || ref.startsWith('actions/cache@')) {
+      const idx = lineNo - 1;
+      const owner = jobs.find((j) => idx >= j.start && idx < j.end);
+      if (owner) owner.cacheRefs.push(ref);
     }
     if (ref.startsWith('actions/checkout@')) {
       const stepIndent = indentOf(line);
@@ -173,19 +343,28 @@ function checkFile(rel: string, content: string, errors: string[]): number {
     }
   }
 
-  // publish / contents:write jobs must carry the strict tag-push guard.
+  // Guarded jobs must carry the strict tag-push guard at job level;
+  // privileged jobs must not use any upstream cache.
   for (const job of jobs) {
-    const block = lines.slice(job.start, job.end).join('\n');
-    const isPublish = /publish/i.test(job.name);
-    const grantsWrite = /^[ \t]+contents:[ \t]*write[ \t]*$/m.test(block);
-    if (!isPublish && !grantsWrite) continue;
-    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const guarded = new RegExp(
-      `${esc(GUARD_EVENT)}[ \\t]*&&[ \\t]*${esc(GUARD_TAG)}`,
-    ).test(block);
-    if (!guarded) {
+    const guardedByName = GUARDED_NAME.test(job.name);
+    const guardedByPerms = job.privileged.size > 0;
+    if (guardedByName || guardedByPerms) {
+      if (job.jobIf === null) {
+        errors.push(
+          `${rel}: job "${job.name}" must require a direct job-level if: ${GUARD_EVENT} && ${GUARD_TAG}`,
+        );
+      } else {
+        const err = guardError(job.jobIf);
+        if (err) {
+          errors.push(
+            `${rel}: job "${job.name}" job-level if: is invalid (${err}): ${GUARD_EVENT} && ${GUARD_TAG}`,
+          );
+        }
+      }
+    }
+    if (guardedByPerms && job.cacheRefs.length > 0) {
       errors.push(
-        `${rel}: job "${job.name}" must require: ${GUARD_EVENT} && ${GUARD_TAG}`,
+        `${rel}: privileged job "${job.name}" must not use cache actions (zero-cache on privileged jobs): ${job.cacheRefs.join(', ')}`,
       );
     }
   }
@@ -241,4 +420,6 @@ function main(): number {
   return 0;
 }
 
-process.exitCode = main();
+if (import.meta.main) {
+  process.exitCode = main();
+}

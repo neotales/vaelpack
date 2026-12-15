@@ -34,6 +34,9 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.verify-tag.outputs.version }}
+      tag_oid: ${{ steps.verify-tag.outputs.tag_oid }}
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
     env:
       LOG_LEVEL: ${{ inputs.log_level }}
@@ -69,15 +72,22 @@ jobs:
             df -h . || true
           fi
       - name: Verify tag, ancestry, and version
+        id: verify-tag
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           PKG_VERSION="$(cargo pkgid -p vaelpack | sed 's/.*@//')"
+          TAG_OID=""
           if [ "$EVENT_NAME" = "push" ]; then
             TAG="$GITHUB_REF_NAME"
             test "$(git cat-file -t "$TAG")" = "tag"
+            LOCAL_TAG_OID="$(git rev-parse "refs/tags/$TAG")"
+            REMOTE_TAG_OID="$(git ls-remote origin "refs/tags/$TAG" | awk '{print $1}')"
+            test -n "$REMOTE_TAG_OID" && test "$LOCAL_TAG_OID" = "$REMOTE_TAG_OID"
+            TAG_OID="$LOCAL_TAG_OID"
+            test "$(git rev-parse "$TAG^{commit}")" = "$GITHUB_SHA"
             git merge-base --is-ancestor "$TAG^{commit}" origin/dev
             test "${TAG#v}" = "$PKG_VERSION"
             VER="${TAG#v}"
@@ -88,6 +98,8 @@ jobs:
           fi
           echo "VER=$VER" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag_oid=$TAG_OID" >> "$GITHUB_OUTPUT"
           export SOURCE_DATE_EPOCH
       - name: Test workspace
         run: cargo test --workspace --locked
@@ -125,14 +137,14 @@ jobs:
           [package.remote_installer]
           base_url = 'https://github.com/neotales/vaelpack/releases/download'
           version = '${VER}'
-          targets = ['linux-amd64-glibc', 'windows-amd64']
+          targets = ['linux-amd64-glibc']
           [[package]]
           format = 'remote-ps1'
           artifacts = []
           [package.remote_installer]
           base_url = 'https://github.com/neotales/vaelpack/releases/download'
           version = '${VER}'
-          targets = ['linux-amd64-glibc', 'windows-amd64']
+          targets = ['linux-amd64-glibc']
           EOF
           target/release/vpack package --config release-assets-config.toml
           mkdir -p release
@@ -153,8 +165,18 @@ jobs:
             --file "release/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" \
             --file release/install.sh \
             --file release/install.ps1
-          CDX_FILE="release/vaelpack-${VER}.cdx.json" python3 -c 'import json, os; d = json.load(open(os.environ["CDX_FILE"])); assert d.get("bomFormat") == "CycloneDX", d; assert d.get("specVersion"), d; assert d.get("serialNumber"), d'
-          (cd release && sha256sum "vpack-${VER}-linux-amd64-glibc.tar.gz" "vpack-notify-${VER}-linux-amd64-glibc.tar.gz" > SHA256SUMS.txt)
+          jq -e '.bomFormat == "CycloneDX" and (.specVersion | length > 0) and (.serialNumber | startswith("urn:uuid:"))' "release/vaelpack-${VER}.cdx.json" >/dev/null
+          (
+            cd release
+            printf '%s\n' \
+              "vpack-${VER}-linux-amd64-glibc.tar.gz" \
+              "vpack-notify-${VER}-linux-amd64-glibc.tar.gz" \
+              "install.sh" \
+              "install.ps1" \
+              "vaelpack-${VER}.cdx.json" \
+              "vaelpack-${VER}.spdx.json" \
+              | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+          )
           rm -f release-assets-config.toml
           ls -l release
           cat release/SHA256SUMS.txt
@@ -188,6 +210,8 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
+      id-token: write
+      attestations: write
       actions: read
     env:
       LOG_LEVEL: ${{ inputs.log_level }}
@@ -199,6 +223,32 @@ jobs:
         with:
           name: vaelpack-${{ github.ref_name }}-linux-amd64
           path: release
+      - name: Re-verify remote tag identity
+        env:
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_TAG_OID: ${{ needs.build.outputs.tag_oid }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REMOTE_TAG_OID="$(git ls-remote "https://github.com/${GH_REPO}.git" "refs/tags/${GITHUB_REF_NAME}" | awk '{print $1}')"
+          test -n "$REMOTE_TAG_OID" && test "$REMOTE_TAG_OID" = "$EXPECTED_TAG_OID"
+      - name: Attest build provenance for release archives and installers
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/vpack-*.tar.gz
+            release/vpack-notify-*.tar.gz
+            release/install.sh
+            release/install.ps1
+      - name: Attest CycloneDX SBOM for release archives and installers
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/vpack-*.tar.gz
+            release/vpack-notify-*.tar.gz
+            release/install.sh
+            release/install.ps1
+          sbom-path: release/vaelpack-${{ needs.build.outputs.version }}.cdx.json
       - name: Create draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -208,6 +258,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VER: ${{ needs.build.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -215,7 +266,27 @@ jobs:
           mkdir -p verify
           gh release download "$GITHUB_REF_NAME" --dir verify
           ls -l verify
+          diff <(cd release && ls -1 | LC_ALL=C sort) <(cd verify && ls -1 | LC_ALL=C sort)
+          for f in release/*; do
+            name="$(basename "$f")"
+            cmp -s "release/$name" "verify/$name"
+          done
           (cd verify && sha256sum -c SHA256SUMS.txt)
+          gh attestation verify "verify/vpack-${VER}-linux-amd64-glibc.tar.gz" --repo "$GH_REPO"
+          gh attestation verify "verify/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" --repo "$GH_REPO"
+          gh attestation verify "verify/install.sh" --repo "$GH_REPO"
+          gh attestation verify "verify/install.ps1" --repo "$GH_REPO"
+          jq -e '.bomFormat == "CycloneDX" and (.specVersion | length > 0) and (.serialNumber | startswith("urn:uuid:"))' "verify/vaelpack-${VER}.cdx.json" >/dev/null
+          bash verify/install.sh --self-test
+          bash verify/install.sh --check
+          rm -rf /tmp/vpack-verify-smoke
+          mkdir -p /tmp/vpack-verify-smoke
+          tar -xzf "verify/vpack-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-verify-smoke
+          test "$(/tmp/vpack-verify-smoke/vpack --version)" = "vpack ${VER}"
+          /tmp/vpack-verify-smoke/vpack --help >/dev/null
+          tar -xzf "verify/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-verify-smoke
+          test "$(/tmp/vpack-verify-smoke/vpack-notify --version)" = "vpack-notify ${VER}"
+          /tmp/vpack-verify-smoke/vpack-notify --help >/dev/null
       - name: Promote draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

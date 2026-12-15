@@ -1,0 +1,298 @@
+/**
+ * Tests for eng/check-action-pins.vts.
+ *
+ * Usage: vjs eng/check-action-pins.test.vts
+ *
+ * Writes fixture workflows into a temporary directory (created with
+ * mkdtempSync, always removed in `finally`), runs the checker against each
+ * fixture directory via the `vjs` binary, and asserts pass/fail outcomes.
+ * Also asserts the repository's own .github/workflows passes.
+ */
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import process from 'node:process';
+
+const ENG_DIR = dirname(new URL(import.meta.url).pathname);
+const CHECKER = join(ENG_DIR, 'check-action-pins.vts');
+const REPO_WORKFLOWS = join(ENG_DIR, '..', '.github', 'workflows');
+const GUARD = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')";
+const CHECKOUT_SHA = '3d3c42e5aac5ba805825da76410c181273ba90b1';
+const HARDEN_SHA = 'a0aec960f8e7f7f2a0335a089fb53d28a4bedeab';
+const CACHE_SHA = 'd1527c8f67ef9af357290475d4af4b0fab8f12e0';
+const ACTION_CACHE_SHA = '9000827ccba6bdab643e8b6fd33ac0654aef8333';
+
+function vjsBin(): string {
+  const local = join(homedir(), '.local', 'bin', 'vjs');
+  return existsSync(local) ? local : 'vjs';
+}
+
+function runChecker(dir: string): { code: number; out: string } {
+  const res = spawnSync(vjsBin(), [CHECKER, dir], { encoding: 'utf8' });
+  return {
+    code: res.status ?? 127,
+    out: `${res.stdout ?? ''}${res.stderr ?? ''}${res.error ? String(res.error) : ''}`,
+  };
+}
+
+function header(withPermissions: boolean): string {
+  const lines = ['name: Fixture', 'on:', '  push:'];
+  if (withPermissions) lines.push('permissions: {}');
+  lines.push('jobs:');
+  return lines.join('\n') + '\n';
+}
+
+function plainJob(name: string, extraSteps = '', extraJobKeys = ''): string {
+  return [
+    `  ${name}:`,
+    '    runs-on: linux-amd64',
+    '    timeout-minutes: 10',
+    '    permissions:',
+    '      contents: read',
+    ...(extraJobKeys ? [extraJobKeys] : []),
+    '    steps:',
+    `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+    '        with:',
+    '          persist-credentials: false',
+    ...(extraSteps ? [extraSteps] : []),
+    '      - run: echo ok',
+    '',
+  ].join('\n');
+}
+
+let failures = 0;
+function expect(
+  label: string,
+  condition: boolean,
+  detail = '',
+): void {
+  if (condition) {
+    console.log(`ok - ${label}`);
+  } else {
+    failures++;
+    console.error(`FAIL - ${label}${detail ? `: ${detail}` : ''}`);
+  }
+}
+
+function main(): void {
+  const root = mkdtempSync(join(tmpdir(), 'check-action-pins-test-'));
+  try {
+    let seq = 0;
+    const fixture = (label: string, content: string): string => {
+      const dir = join(root, `case-${seq++}`);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'workflow.yml'), content);
+      return dir;
+    };
+    const expectPass = (label: string, content: string) => {
+      const res = runChecker(fixture(label, content));
+      expect(label, res.code === 0, res.out.trim());
+    };
+    const expectFail = (label: string, content: string, needle: string) => {
+      const res = runChecker(fixture(label, content));
+      expect(
+        label,
+        res.code !== 0 && res.out.includes(needle),
+        `code=${res.code} out=${res.out.trim()}`,
+      );
+    };
+
+    // Passing: valid guarded + unguarded jobs.
+    const valid = [
+      header(true),
+      plainJob(
+        'test',
+        `      - uses: Swatinem/rust-cache@${CACHE_SHA} # v2.9.3`,
+      ),
+      [
+        '  publish-release:',
+        '    runs-on: linux-amd64',
+        '    timeout-minutes: 10',
+        `    if: ${GUARD}`,
+        '    permissions:',
+        '      contents: write',
+        '      id-token: write',
+        '    steps:',
+        `      - uses: step-security/harden-runner@${HARDEN_SHA} # v2.24.0`,
+        `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+        '        with:',
+        '          persist-credentials: false',
+        '      - run: echo ok',
+        '',
+      ].join('\n'),
+    ].join('');
+    expectPass('valid workflow passes', valid);
+
+    // Passing: the repository's own workflows.
+    const real = runChecker(REPO_WORKFLOWS);
+    expect('.github/workflows passes', real.code === 0, real.out.trim());
+
+    // Failing: unpinned @v7.
+    expectFail(
+      'unpinned @v7 fails',
+      header(true) +
+        plainJob('test').replace(`actions/checkout@${CHECKOUT_SHA}`, 'actions/checkout@v7'),
+      '40-char',
+    );
+
+    // Failing: missing top-level permissions: {}.
+    expectFail(
+      'missing top-level permissions fails',
+      header(false) + plainJob('test'),
+      'missing top-level permissions',
+    );
+
+    // Failing: checkout without persist-credentials: false.
+    expectFail(
+      'checkout without persist-credentials fails',
+      header(true) + plainJob('test').replace('          persist-credentials: false\n', ''),
+      'persist-credentials: false',
+    );
+
+    // Failing: YAML anchor, alias, explicit tag, flow mapping.
+    expectFail(
+      'YAML anchor fails',
+      header(true) + plainJob('test').replace('runs-on: linux-amd64', 'runs-on: &a linux-amd64'),
+      'anchor',
+    );
+    expectFail(
+      'YAML alias fails',
+      header(true) + plainJob('test').replace('runs-on: linux-amd64', 'runs-on: *a'),
+      'alias',
+    );
+    expectFail(
+      'YAML explicit tag fails',
+      header(true) + plainJob('test').replace('runs-on: linux-amd64', 'runs-on: !!str linux-amd64'),
+      'explicit tag',
+    );
+    expectFail(
+      'YAML flow mapping fails',
+      header(true) + plainJob('test', '', '    env: {a: 1}'),
+      'flow mapping',
+    );
+
+    // Failing: tag guard only in a comment.
+    expectFail(
+      'guard only in comment fails',
+      header(true) +
+        [
+          '  release:',
+          '    runs-on: linux-amd64',
+          `    # if: ${GUARD}`,
+          '    permissions:',
+          '      contents: read',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '      - run: echo ok',
+          '',
+        ].join('\n'),
+      'direct job-level if',
+    );
+
+    // Failing: tag guard only in a step if:.
+    expectFail(
+      'guard only in step if fails',
+      header(true) +
+        [
+          '  release:',
+          '    runs-on: linux-amd64',
+          '    permissions:',
+          '      contents: read',
+          '    steps:',
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '      - name: Only step',
+          `        if: ${GUARD}`,
+          '        run: echo ok',
+          '',
+        ].join('\n'),
+      'direct job-level if',
+    );
+
+    // Failing: `|| true` bypass in the job-level if:.
+    expectFail(
+      'guard with || true fails',
+      header(true) + plainJob('release', '', `    if: ${GUARD} || true`),
+      '||',
+    );
+
+    // Failing: guarded job names without the job-level guard.
+    for (const name of ['version', 'audit', 'release', 'publish-release']) {
+      expectFail(
+        `job named ${name} without guard fails`,
+        header(true) + plainJob(name),
+        `job "${name}"`,
+      );
+    }
+
+    // Failing: privileged write permissions without the job-level guard.
+    for (const perm of ['id-token', 'attestations', 'packages', 'contents']) {
+      const job = [
+        '  worker:',
+        '    runs-on: linux-amd64',
+        '    timeout-minutes: 10',
+        '    permissions:',
+        `      ${perm}: write`,
+        '    steps:',
+        `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+        '        with:',
+        '          persist-credentials: false',
+        '      - run: echo ok',
+        '',
+      ].join('\n');
+      expectFail(
+        `job granting ${perm}: write without guard fails`,
+        header(true) + job,
+        'job "worker"',
+      );
+    }
+
+    // Failing: privileged job using a cache action (guard present).
+    for (const [label, ref] of [
+      ['Swatinem/rust-cache', `Swatinem/rust-cache@${CACHE_SHA}`],
+      ['actions/cache', `actions/cache@${ACTION_CACHE_SHA}`],
+    ] as const) {
+      const job = [
+        '  publish-release:',
+        '    runs-on: linux-amd64',
+        '    timeout-minutes: 10',
+        `    if: ${GUARD}`,
+        '    permissions:',
+        '      contents: write',
+        '      id-token: write',
+        '    steps:',
+        `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+        '        with:',
+        '          persist-credentials: false',
+        `      - uses: ${ref}`,
+        '      - run: echo ok',
+        '',
+      ].join('\n');
+      expectFail(
+        `privileged job using ${label} fails`,
+        header(true) + job,
+        'zero-cache',
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+try {
+  main();
+} catch (err) {
+  failures++;
+  console.error(`FAIL - unexpected error: ${String(err)}`);
+}
+if (failures > 0) {
+  console.error(`check-action-pins.test: FAILED (${failures} failure(s))`);
+  process.exitCode = 1;
+} else {
+  console.log('check-action-pins.test: ok');
+}

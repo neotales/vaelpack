@@ -28,11 +28,11 @@ env:
   RUST_BACKTRACE: "1"
   RUSTDOCFLAGS: "-D warnings"
 jobs:
-  audit:
+  supply-chain:
     # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
     # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
     runs-on: linux-amd64
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -76,11 +76,89 @@ jobs:
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Install pinned cargo-deny
-        run: cargo install cargo-deny --version 0.22.3 --locked
-      - name: Run cargo-deny
-        run: cargo deny --locked check
-      - name: Install pinned cargo-audit
-        run: cargo install cargo-audit --version 0.22.2 --locked
-      - name: Run cargo-audit
-        run: cargo audit --deny yanked
+      - name: Install pinned cargo-deny and cargo-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-deny --version 0.22.3 --locked
+          cargo install cargo-audit --version 0.22.2 --locked
+      - name: Audit every workspace Cargo.lock
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r lock; do
+            count=$((count + 1))
+            dir="$(dirname "$lock")"
+            cargo deny --manifest-path "$dir/Cargo.toml" --locked check
+            cargo audit --file "$lock" --deny yanked
+          done < <(find . -name Cargo.lock -not -path './target/*' | sort)
+          test "$count" -gt 0
+      - name: Install pinned cargo-geiger
+        run: cargo install cargo-geiger --version 0.14.0 --locked
+      - name: Run cargo-geiger
+        run: cargo geiger --workspace --all-features --output-format Ascii
+      - name: Provision checksum-pinned vjs, actionlint, and zizmor
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          mkdir -p "$BIN_DIR"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          if ! command -v vjs >/dev/null 2>&1 || [ "$(vjs --version)" != "vjs 0.0.0-alpha.18" ]; then
+            curl -fsSL -o "$TMP_DIR/vjs.tar.gz" "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.18/vjs-v0.0.0-alpha.18-linux-amd64.tar.gz"
+            echo "1a6c0479d94d725e0ae0121340fef9ecd63004950396664b1073a41d149f8ca7  $TMP_DIR/vjs.tar.gz" | sha256sum -c -
+            tar -xzf "$TMP_DIR/vjs.tar.gz" -C "$TMP_DIR"
+            install -m 0755 "$TMP_DIR/vjs" "$BIN_DIR/vjs"
+          fi
+          curl -fsSL -o "$TMP_DIR/actionlint.tar.gz" "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $TMP_DIR/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/actionlint.tar.gz" -C "$TMP_DIR" actionlint
+          install -m 0755 "$TMP_DIR/actionlint" "$BIN_DIR/actionlint"
+          curl -fsSL -o "$TMP_DIR/zizmor.tar.gz" "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          echo "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  $TMP_DIR/zizmor.tar.gz" | sha256sum -c -
+          tar -xzf "$TMP_DIR/zizmor.tar.gz" -C "$TMP_DIR" zizmor
+          install -m 0755 "$TMP_DIR/zizmor" "$BIN_DIR/zizmor"
+          vjs --version
+          "$BIN_DIR/actionlint" --version
+          "$BIN_DIR/zizmor" --version
+      - name: Check workflow pins and lint workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          vjs eng/check-action-pins.vts
+          actionlint .github/workflows/*.yml
+          zizmor --offline --min-severity medium .github/workflows
+  codeql:
+    runs-on: linux-amd64
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.skip_cache }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' && !inputs.skip_cache }}
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal
+      - name: Initialize CodeQL for Rust
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: rust
+          queries: security-extended,security-and-quality
+      - name: Build workspace for CodeQL
+        run: cargo build --workspace --locked
+      - name: Analyze with CodeQL
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: "/language:rust"
