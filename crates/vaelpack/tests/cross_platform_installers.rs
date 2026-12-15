@@ -10,6 +10,7 @@ const LOCAL_SH: &str = "dist/install.sh";
 const LOCAL_PS: &str = "dist/install.ps1";
 const REMOTE_SH: &str = "dist/my-app-1.2.3-install.sh";
 const REMOTE_PS: &str = "dist/my-app-1.2.3-install.ps1";
+const PINNED_PS: &str = "dist/pinned.ps1";
 const CONFIG: &str = r"
 schema = 1
 [project]
@@ -123,7 +124,7 @@ fn assert_payload(dir: &Path, filename: &str) {
 fn installer_outputs_coexist_and_powershell_contains_required_guards() {
     let root = fixture();
     let root = root.path();
-    for script in [LOCAL_PS, REMOTE_PS, "dist/pinned.ps1"] {
+    for script in [LOCAL_PS, REMOTE_PS, PINNED_PS] {
         let text = fs::read_to_string(root.join(script)).unwrap();
         assert!(text.starts_with("#!/usr/bin/env pwsh\n#Requires -Version 5.1\n"));
         for word in ["XDG_BIN_HOME", "MY_APP", "ReparsePoint", "ProgramFiles"] {
@@ -189,7 +190,7 @@ fn installer_metadata_and_output_collisions_fail_before_writes() {
 }
 
 fn powershells() -> Vec<&'static str> {
-    let interpreters: Vec<_> = ["pwsh", "powershell"]
+    let interpreters: Vec<_> = ["pwsh", "powershell.exe"]
         .into_iter()
         .filter(|name| {
             Command::new(name)
@@ -206,7 +207,7 @@ fn powershells() -> Vec<&'static str> {
     #[cfg(windows)]
     assert!(
         !interpreters.is_empty(),
-        "PowerShell is required on Windows"
+        "PowerShell is required on Windows: install pwsh or powershell.exe"
     );
     interpreters
 }
@@ -234,6 +235,7 @@ fn ps_local(root: &Path, interpreter: &str) {
         );
         assert!(output.contains("no-write"));
     }
+    assert_self_test(ps(root, interpreter, LOCAL_PS), "-SelfTest", root);
     assert!(!preview.exists());
 
     let xdg = root.join("XDG [literal]");
@@ -246,7 +248,7 @@ fn ps_local(root: &Path, interpreter: &str) {
         ("env", app.clone(), "renamed"),
         ("-InstallDir", direct, "cli-name"),
         ("-Prefix", prefix.join("bin"), "my-app"),
-        ("-Global", system.clone(), "my-app"),
+        ("-System", system.clone(), "my-app"),
     ] {
         let mut command = ps(root, interpreter, LOCAL_PS);
         command.env("XDG_BIN_HOME", &xdg);
@@ -268,7 +270,7 @@ fn ps_local(root: &Path, interpreter: &str) {
             "-Prefix" => {
                 command.arg(flag).arg(&prefix).arg("-System");
             }
-            "-Global" => {
+            "-System" => {
                 command.arg(flag).env("MY_APP_SYSTEM_BIN_DIR", &system);
             }
             _ => {}
@@ -307,6 +309,35 @@ fn ps_local(root: &Path, interpreter: &str) {
 
     #[cfg(unix)]
     ps_local_rejects_symlinks(root, interpreter, &xdg);
+    #[cfg(windows)]
+    ps_local_rejects_junction(root, interpreter, &xdg);
+}
+
+#[cfg(windows)]
+fn ps_local_rejects_junction(root: &Path, interpreter: &str, xdg: &Path) {
+    let link = root.join("ps-junction");
+    fs::write(
+        root.join("junction.ps1"),
+        "param($Link, $Target)\n$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Junction -Path $Link -Target $Target",
+    )
+    .unwrap();
+    expect_ok(
+        ps(root, interpreter, "junction.ps1")
+            .arg(&link)
+            .arg(xdg)
+            .output()
+            .unwrap(),
+    );
+    expect_error(
+        &ps(root, interpreter, LOCAL_PS)
+            .arg("-InstallDir")
+            .arg(link.join("nested"))
+            .output()
+            .unwrap(),
+        "reparse point",
+    );
+    fs::remove_dir(link).unwrap();
+    assert!(!xdg.join("nested").exists());
 }
 
 #[cfg(unix)]
@@ -337,12 +368,25 @@ fn ps_local_rejects_symlinks(root: &Path, interpreter: &str, xdg: &Path) {
 #[test]
 fn powershell_local_and_release_installers() {
     let interpreters = powershells();
-    if interpreters.is_empty() {
-        eprintln!("PowerShell execution skipped: neither pwsh nor powershell is on PATH");
-    }
     for interpreter in interpreters {
         ps_execution(interpreter);
     }
+}
+
+fn assert_self_test(mut command: Command, flag: &str, root: &Path) {
+    let untouched = root.join("self-test-no-install");
+    assert!(
+        expect_ok(
+            command
+                .arg(flag)
+                .env("MY_APP_INSTALL_DIR", &untouched)
+                .env("MY_APP_BIN_NAME", "../invalid")
+                .output()
+                .unwrap()
+        )
+        .contains("Self-test passed")
+    );
+    assert!(!untouched.exists());
 }
 
 fn ps_execution(interpreter: &str) {
@@ -384,15 +428,10 @@ fn ps_execution(interpreter: &str) {
             .unwrap(),
         "Invalid HTTPS base URL",
     );
-    let report = expect_ok(
-        ps(root, interpreter, REMOTE_PS)
-            .arg("-SelfTest")
-            .output()
-            .unwrap(),
-    );
-    assert!(report.contains("Self-test passed"));
+    assert_self_test(ps(root, interpreter, REMOTE_PS), "-SelfTest", root);
+    assert_self_test(ps(root, interpreter, PINNED_PS), "-SelfTest", root);
     let pinned = expect_ok(
-        ps(root, interpreter, "dist/pinned.ps1")
+        ps(root, interpreter, PINNED_PS)
             .args(["-Check", "-Prefix"])
             .arg(root.join("pinned-prefix"))
             .output()
@@ -400,7 +439,100 @@ fn ps_execution(interpreter: &str) {
     );
     assert!(pinned.contains("https://example.org/raw"));
     assert!(pinned.contains("pinned-prefix"));
+    ps_download_guards(root, interpreter);
+    #[cfg(target_os = "macos")]
+    ps_macos_system_aliases(root, interpreter);
     assert!(!root.join("executed").exists());
+}
+
+fn ps_download_guards(root: &Path, interpreter: &str) {
+    let pinned = fs::read_to_string(root.join(PINNED_PS)).unwrap();
+    let dest = root.join("no-download");
+    fs::write(
+        root.join("pinned-http.ps1"),
+        pinned.replace("https://example.org/raw", "http://127.0.0.1:1/raw"),
+    )
+    .unwrap();
+    expect_error(
+        &ps(root, interpreter, "pinned-http.ps1")
+            .arg("-InstallDir")
+            .arg(&dest)
+            .output()
+            .unwrap(),
+        "must use HTTPS",
+    );
+    assert!(!dest.exists());
+
+    // Replace only the transport call; exercise the real digest, unblock and
+    // install path with local bytes and the generated pinned digest.
+    let mocked = pinned.replace(
+        "Save-Https $PinnedUrl $File 268435456",
+        "[IO.File]::Copy($env:TEST_DOWNLOAD, $File)",
+    );
+    assert_ne!(mocked, pinned);
+    fs::write(root.join("pinned-offline.ps1"), &mocked).unwrap();
+    let sample = root.join("download");
+    fs::write(&sample, b"hello").unwrap();
+    let run = || {
+        let mut command = ps(root, interpreter, "pinned-offline.ps1");
+        command
+            .arg("-InstallDir")
+            .arg(&dest)
+            .env("TEST_DOWNLOAD", &sample);
+        command
+    };
+    expect_ok(run().output().unwrap());
+    let installed = dest.join("my-app");
+    assert_eq!(fs::read(&installed).unwrap(), b"hello");
+    fs::remove_dir_all(&dest).unwrap();
+    fs::write(&sample, b"tampered").unwrap();
+    // A checksum failure must not reach unblocking, even on Windows.
+    fs::write(
+        root.join("pinned-offline.ps1"),
+        mocked.replace(
+            "function Install-VerifiedPayload",
+            "function Unblock-File { throw 'Unexpected unblock' }\nfunction Install-VerifiedPayload",
+        ),
+    )
+    .unwrap();
+    expect_error(&run().output().unwrap(), "SHA-256 mismatch");
+    assert!(!dest.exists());
+}
+
+#[cfg(target_os = "macos")]
+fn macos_alias_tempdirs() -> Vec<(tempfile::TempDir, std::path::PathBuf)> {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let tmp_bin = tmp.path().join("bin");
+    let mut dirs = vec![(tmp, tmp_bin)];
+    let user = tempfile::tempdir().unwrap();
+    let real = user.path().canonicalize().unwrap();
+    if let Ok(rel) = real.strip_prefix("/private/var/folders") {
+        dirs.push((user, Path::new("/var/folders").join(rel).join("bin")));
+    }
+    dirs
+}
+
+#[cfg(target_os = "macos")]
+fn ps_macos_system_aliases(root: &Path, interpreter: &str) {
+    for alias in ["/tmp", "/tmp/.", "/var", "/etc"] {
+        expect_error(
+            &ps(root, interpreter, "pinned-http.ps1")
+                .args(["-InstallDir", alias])
+                .output()
+                .unwrap(),
+            "reparse point",
+        );
+    }
+    for (_temp, bin) in macos_alias_tempdirs() {
+        expect_ok(
+            ps(root, interpreter, LOCAL_PS)
+                .arg("-InstallDir")
+                .arg(&bin)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&bin, "my-app");
+    }
 }
 
 #[cfg(unix)]
@@ -422,6 +554,7 @@ mod unix {
     fn bash_local_destinations_and_symlinks() {
         let root = fixture();
         let root = root.path();
+        assert_self_test(bash(root, LOCAL_SH), "--self-test", root);
         let lower = root.join("xdg");
         let higher = root.join("app");
         let system = root.join("system");
@@ -521,40 +654,51 @@ mod unix {
         assert!(!root.join("executed").exists());
     }
 
+    fn mock_tool(root: &Path, name: &str, script: &str) {
+        let path = root.join(name);
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     fn mock_curl(root: &Path) {
-        let path = root.join("curl");
-        fs::write(
-            &path,
+        mock_tool(
+            root,
+            "curl",
             r#"#!/usr/bin/env bash
 set -eu
 [[ "$1" = -q ]] || exit 10
-seen=0
+proto= redir=
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --proto|--proto-redir) [[ "$2" = '=https' ]] || exit 11; seen=$((seen + 1)); shift ;;
+        --proto) proto=$2; shift ;;
+        --proto-redir) redir=$2; shift ;;
         --output) out=$2; shift ;;
         https://*) url=$1 ;;
     esac
     shift
 done
-[[ "$seen" = 2 ]] || exit 12
+[[ "$proto" = '=https' && "$redir" = '=https' ]] || exit 12
 printf '%s\n' "$url" >> "$MOCK/calls"
+if [[ -f "$MOCK/redirect" ]]; then
+    cp -- "$MOCK/redirect" "$out"
+    printf 302
+    exit
+fi
 cp -- "$MOCK/${url#https://example.org/download/}" "$out"
 printf 200
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     fn remote(root: &Path) -> Command {
         let mut cmd = bash(root, REMOTE_SH);
         let path = std::env::var_os("PATH").unwrap();
-        let path = std::env::join_paths(
+        let mock_path = std::env::join_paths(
             std::iter::once(root.to_owned()).chain(std::env::split_paths(&path)),
         )
         .unwrap();
-        cmd.env("PATH", path)
+        cmd.env("PATH", mock_path)
+            .env("SYSTEM_PATH", path)
             .env("MOCK", root)
             .env("MY_APP_OS", "linux")
             .env("ARCH", "x64")
@@ -609,10 +753,7 @@ printf 200
         );
         assert!(checked.contains("/v2.3.4/my-app-2.3.4-macos-arm64.tar.gz"));
         assert!(checked.contains("system"));
-        assert!(
-            expect_ok(remote(root).arg("--self-test").output().unwrap())
-                .contains("Self-test passed")
-        );
+        assert_self_test(remote(root), "--self-test", root);
         assert!(!install.exists());
         assert!(!root.join("calls").exists());
 
@@ -642,6 +783,32 @@ printf 200
         assert!(!root.join("executed").exists());
     }
 
+    #[test]
+    fn bash_release_refuses_http_redirect() {
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        fs::write(
+            root.join("redirect"),
+            "Location: http://127.0.0.1:1/archive\r\n",
+        )
+        .unwrap();
+        let dest = root.join("redirect-destination");
+        expect_error(
+            &remote(root)
+                .arg("--install-dir")
+                .arg(&dest)
+                .output()
+                .unwrap(),
+            "download failed",
+        );
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            "https://example.org/download/latest.txt\n"
+        );
+    }
+
     fn invalid_tar(archive: &Path, entry: &str, kind: tar::EntryType) {
         let file = fs::File::create(archive).unwrap();
         let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
@@ -668,6 +835,15 @@ printf 200
         let root = fixture();
         let root = root.path();
         mock_curl(root);
+        mock_tool(
+            root,
+            "tar",
+            r#"#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$1" >> "$MOCK/tar-calls"
+PATH=$SYSTEM_PATH exec tar "$@"
+"#,
+        );
         let release = root.join("v1.2.3");
         fs::create_dir(&release).unwrap();
         let archive = release.join(ARCHIVE);
@@ -694,11 +870,13 @@ printf 200
         );
         assert!(!root.join("calls").exists());
         expect_error(&run().output().unwrap(), "SHA-256 mismatch");
+        let tar_calls = root.join("tar-calls");
+        assert!(!tar_calls.exists());
         fs::write(release.join("SHA256SUMS.txt"), "invalid manifest\n").unwrap();
         expect_error(&run().output().unwrap(), "digest not found");
         for (entry, kind, message) in [
             ("../escape", tar::EntryType::Regular, "traversal"),
-            ("/etc/evil", tar::EntryType::Regular, "traversal"),
+            ("/abs", tar::EntryType::Regular, "traversal"),
             ("C:/drive", tar::EntryType::Regular, "traversal"),
             ("back\\slash", tar::EntryType::Regular, "traversal"),
             ("sym", tar::EntryType::Symlink, "link"),
@@ -707,6 +885,8 @@ printf 200
             invalid_tar(&archive, entry, kind);
             manifest(&release, &[ARCHIVE]);
             expect_error(&run().output().unwrap(), message);
+            assert_eq!(fs::read_to_string(&tar_calls).unwrap(), "-tPf\n-tvPf\n");
+            fs::remove_file(&tar_calls).unwrap();
         }
         assert!(!output.exists());
         assert!(!root.join("escape").exists());
@@ -716,5 +896,48 @@ printf 200
         symlink(&protected, &output).unwrap();
         expect_error(&run().output().unwrap(), "symlink");
         assert_eq!(fs::read_dir(protected).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bash_macos_system_aliases() {
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        for alias in ["/tmp", "/tmp/.", "/var", "/etc"] {
+            expect_error(
+                &remote(root)
+                    .args(["--install-dir", alias])
+                    .output()
+                    .unwrap(),
+                "symlink",
+            );
+        }
+        for (_temp, bin) in macos_alias_tempdirs() {
+            expect_ok(
+                bash(root, LOCAL_SH)
+                    .arg("--install-dir")
+                    .arg(&bin)
+                    .output()
+                    .unwrap(),
+            );
+            assert_payload(&bin, "my-app");
+        }
+        // Keep the real system link untouched; simulate a changed readlink result.
+        mock_tool(
+            root,
+            "readlink",
+            "#!/bin/sh\n[ \"$1\" = /tmp ] || exit 1\nprintf '/private/var\\n'\n",
+        );
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        expect_error(
+            &remote(root)
+                .arg("--install-dir")
+                .arg(temp.path().join("bin"))
+                .output()
+                .unwrap(),
+            "unexpected macOS system symlink target",
+        );
+        assert!(!root.join("calls").exists());
     }
 }

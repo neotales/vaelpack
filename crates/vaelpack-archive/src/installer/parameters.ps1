@@ -3,4 +3,5 @@
     [Alias('Global')][switch]$System,
     [string]$BinName,
     [Alias('DryRun')][switch]$Check,
+    [switch]$SelfTest,
     [Alias('h')][switch]$Help

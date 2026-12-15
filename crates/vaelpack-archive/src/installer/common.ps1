@@ -1,6 +1,6 @@
 
 $OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
-$InstallOptions = '[-Prefix DIR] [-InstallDir DIR | -BinDir DIR] [-System | -Global] [-BinName NAME] [-Check | -DryRun]'
+$InstallOptions = '[-Prefix DIR] [-InstallDir DIR | -BinDir DIR] [-System | -Global] [-BinName NAME] [-Check | -DryRun | -SelfTest]'
 
 function Get-AppEnv([string]$Key) {
     [Environment]::GetEnvironmentVariable("${App}_$Key")
@@ -58,17 +58,58 @@ function Assert-Destination([string]$Path, [bool]$Replace) {
         throw 'Destination is a directory or reparse point'
     }
     if ($Item -and !$Replace) { throw 'Destination exists (use -Force to replace)' }
-    $Dir = [IO.Path]::GetDirectoryName($Path)
+    $Bin = [IO.Path]::GetDirectoryName($Path)
+    $Dir = $Bin
     while ($Dir) {
         $Item = Get-InstallItem $Dir
-        $MacAlias = [Environment]::OSVersion.Platform -eq [PlatformID]::Unix -and
-            $PSVersionTable.PSEdition -eq 'Core' -and $IsMacOS -and $Dir -cin @('/tmp','/var','/etc')
-        if ($Item -and !$MacAlias -and (!$Item.PSIsContainer -or
-            ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-            throw 'Bin path is not a directory or is a reparse point'
+        if ($Item) {
+            if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                $MacAlias = $IsMacOS -and $Dir -cne $Bin -and $Dir -cin @('/tmp','/var','/etc')
+                if (!$MacAlias -or $Item.LinkTarget -cnotin @("private$Dir", "/private$Dir")) {
+                    throw 'Bin path is a reparse point'
+                }
+            }
+            if (!$Item.PSIsContainer) { throw 'Bin path is not a directory' }
         }
         $Dir = [IO.Path]::GetDirectoryName($Dir)
     }
+}
+
+function New-InstallerStage {
+    $Temp = [IO.Path]::GetTempPath()
+    if (!$OnWindows) {
+        $Dir = & mktemp -d -- ([IO.Path]::Combine($Temp, 'vpack.XXXXXXXXXX'))
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot create staging directory' }
+        return $Dir
+    }
+    # Inherit the ACL of the user's Windows temporary directory.
+    $Dir = [IO.Path]::Combine($Temp, ('vpack-' + [Guid]::NewGuid().ToString('N')))
+    [IO.Directory]::CreateDirectory($Dir).FullName
+}
+
+function Assert-SelfTestRejection([scriptblock]$Action, [string]$ExpectedError) {
+    try { & $Action }
+    catch {
+        if ($_.Exception.Message -ceq $ExpectedError) { return }
+        throw
+    }
+    throw "Self-test expected rejection: $ExpectedError"
+}
+
+function Test-LinkedBinDirectory([string]$Stage) {
+    $Real = [IO.Path]::Combine($Stage, 'real')
+    $Link = [IO.Path]::Combine($Stage, 'bin')
+    [void][IO.Directory]::CreateDirectory($Real)
+    if ($OnWindows) {
+        # A junction exercises the same reparse guard without symlink privileges.
+        New-Item -ItemType Junction -Path $Link -Target $Real | Out-Null
+    } else {
+        & ln -s -- real $Link
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot create self-test symlink' }
+    }
+    try {
+        Assert-SelfTestRejection { Assert-Destination ([IO.Path]::Combine($Link, 'sample')) $true } 'Bin path is a reparse point'
+    } finally { [IO.Directory]::Delete($Link) }
 }
 
 function Install-Payload([string]$Source, [string]$Destination, [bool]$Replace) {

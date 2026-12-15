@@ -1,17 +1,13 @@
 
-function New-DownloadStage {
-    $Temp = [IO.Path]::GetTempPath()
-    if (!$OnWindows) {
-        $Dir = & mktemp -d -- ([IO.Path]::Combine($Temp, 'vpack.XXXXXXXXXX'))
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot create staging directory' }
-        return $Dir
+function Assert-HttpsUri([Uri]$Uri) {
+    if (!$Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https' -or !$Uri.Host -or $Uri.UserInfo -or $Uri.Fragment) {
+        throw 'Download and redirect URLs must use HTTPS without credentials or fragments'
     }
-    $Dir = [IO.Path]::Combine($Temp, ('vpack-' + [Guid]::NewGuid().ToString('N')))
-    [IO.Directory]::CreateDirectory($Dir).FullName
 }
 
 function Save-Https([Uri]$Uri, [string]$Path, [long]$Limit) {
     # Unlike Invoke-WebRequest's automatic redirects, validate every hop before sending.
+    Assert-HttpsUri $Uri
     Add-Type -AssemblyName System.Net.Http
     $Handler = [Net.Http.HttpClientHandler]::new()
     $Handler.AllowAutoRedirect = $false
@@ -26,14 +22,12 @@ function Save-Https([Uri]$Uri, [string]$Path, [long]$Limit) {
     $Client.MaxResponseContentBufferSize = $Limit
     try {
         for ($Hop = 0; $Hop -le 5; $Hop++) {
-            if (!$Uri.IsAbsoluteUri -or $Uri.Scheme -ne 'https' -or !$Uri.Host -or $Uri.UserInfo -or $Uri.Fragment) {
-                throw 'Download and redirect URLs must use HTTPS without credentials or fragments'
-            }
             $Response = $Client.GetAsync($Uri).GetAwaiter().GetResult()
             try {
                 $Status = [int]$Response.StatusCode
                 if ($Status -in @(301,302,303,307,308) -and $Response.Headers.Location) {
                     $Uri = [Uri]::new($Uri, $Response.Headers.Location)
+                    Assert-HttpsUri $Uri
                     continue
                 }
                 if ($Status -ne 200) { throw "Download failed (HTTP $Status)" }

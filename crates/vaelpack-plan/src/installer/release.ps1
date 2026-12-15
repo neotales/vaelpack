@@ -127,44 +127,73 @@ function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
     }
 }
 
-function Test-Installer {
+function Expand-VerifiedPayload([string]$Stage, [string]$Digest, [string]$Format, [string]$ExpectedBin) {
+    $Archive = [IO.Path]::Combine($Stage, 'archive')
+    Assert-Digest $Archive $Digest
+    if ($Format -eq 'zip') { Read-ZipPayload $Archive $Stage $ExpectedBin }
+    else { Read-TarPayload $Stage $ExpectedBin }
+}
+
+function Test-StagedArchive([string]$Stage, [string]$Format, [string]$Rejection) {
+    $Archive = [IO.Path]::Combine($Stage, 'archive')
+    $PayloadPath = [IO.Path]::Combine($Stage, 'payload')
+    $Digest = (Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash
+    if ($Rejection) {
+        Assert-SelfTestRejection { Expand-VerifiedPayload $Stage $Digest $Format 'sample' } $Rejection
+        if ([IO.File]::Exists($PayloadPath)) { throw 'Rejected archive produced a payload' }
+    } else {
+        Assert-SelfTestRejection { Expand-VerifiedPayload $Stage ('0' * 64) $Format 'sample' } 'SHA-256 mismatch'
+        if ([IO.File]::Exists($PayloadPath)) { throw 'Checksum failure produced a payload' }
+        Expand-VerifiedPayload $Stage $Digest $Format 'sample'
+        Assert-Digest $PayloadPath '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+        [IO.File]::Delete($PayloadPath)
+    }
+    [IO.File]::Delete($Archive)
+}
+
+function Test-ZipArchives([string]$Stage) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $Stage = New-DownloadStage
-    try {
-        $Sample = [IO.Path]::Combine($Stage, 'sample')
-        [IO.File]::WriteAllText($Sample, 'hello')
-        $HelloDigest = '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
-        Assert-Digest $Sample $HelloDigest
-        $Rejected = $false
-        try { Assert-Digest $Sample ('0' * 64) } catch { $Rejected = $_.Exception.Message -eq 'SHA-256 mismatch' }
-        if (!$Rejected) { throw 'Checksum self-test failed' }
-        $Archive = [IO.Path]::Combine($Stage, 'test.zip')
-        $Index = 0
-        foreach ($Name in @('wrapped/test.exe','../escape','/etc/evil','C:/evil','dir\evil','link')) {
-            $Zip = [IO.Compression.ZipFile]::Open($Archive, [IO.Compression.ZipArchiveMode]::Create)
-            try {
+    $Sample = [IO.Path]::Combine($Stage, 'sample')
+    [IO.File]::WriteAllText($Sample, 'hello')
+    foreach ($Name in @('', '../escape', '/abs', 'C:/drive', 'dir\evil', 'link')) {
+        $Archive = [IO.Path]::Combine($Stage, 'archive')
+        $Zip = [IO.Compression.ZipFile]::Open($Archive, [IO.Compression.ZipArchiveMode]::Create)
+        $Rejection = ''
+        try {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $Sample, 'wrapped/sample')
+            if ($Name) {
                 $Entry = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($Zip, $Sample, $Name)
-                if ($Name -eq 'link') { $Entry.ExternalAttributes = -1610612736 } # Unix symlink mode
-            } finally { $Zip.Dispose() }
-            if ($Index -eq 0) {
-                Read-ZipPayload $Archive $Stage 'test.exe'
-                Assert-Digest ([IO.Path]::Combine($Stage, 'payload')) $HelloDigest
-                [IO.File]::Delete([IO.Path]::Combine($Stage, 'payload'))
-            } else {
-                $Rejected = $false
-                try { Read-ZipPayload $Archive $Stage $Name }
-                catch { $Rejected = $_.Exception.Message -match '^(Unsafe archive path|ZIP contains a link)' }
-                if (!$Rejected) { throw 'ZIP traversal or link self-test failed' }
+                $Rejection = 'Unsafe archive path (possible traversal)'
+                if ($Name -eq 'link') {
+                    $Entry.ExternalAttributes = -1610612736 # Unix symlink mode
+                    $Rejection = 'ZIP contains a link or special entry'
+                }
             }
-            [IO.File]::Delete($Archive)
-            $Index++
-        }
-        if (!$OnWindows) {
-            & tar -czf ([IO.Path]::Combine($Stage, 'archive')) -C $Stage sample
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot create self-test tar archive' }
-            Read-TarPayload $Stage 'sample'
-            Assert-Digest ([IO.Path]::Combine($Stage, 'payload')) $HelloDigest
+        } finally { $Zip.Dispose() }
+        Test-StagedArchive $Stage 'zip' $Rejection
+    }
+}
+
+function Test-TarArchive([string]$Stage, [string]$Hex, [string]$Rejection) {
+    # Decode the embedded gzip fixture without requiring APIs newer than .NET Framework.
+    $Bytes = [byte[]]::new($Hex.Length / 2)
+    for ($I = 0; $I -lt $Bytes.Length; $I++) {
+        $Bytes[$I] = [Convert]::ToByte($Hex.Substring(2 * $I, 2), 16)
+    }
+    [IO.File]::WriteAllBytes([IO.Path]::Combine($Stage, 'archive'), $Bytes)
+    Test-StagedArchive $Stage 'tar.gz' $Rejection
+}
+
+function Test-Installer {
+    $Stage = New-InstallerStage
+    try {
+        Test-ZipArchives $Stage
+        if (Get-Command tar -CommandType Application -ErrorAction SilentlyContinue) {
+            Test-TarArchive $Stage $TestTarGood ''
+            Test-TarArchive $Stage $TestTarTraversal 'Unsafe archive path (possible traversal)'
+            Test-TarArchive $Stage $TestTarAbsolute 'Unsafe archive path (possible traversal)'
+            Test-TarArchive $Stage $TestTarLink 'Archive contains a link or special entry'
         }
         Write-Output 'Self-test passed (SHA-256 and archive paths)'
     } finally { [IO.Directory]::Delete($Stage, $true) }
@@ -172,7 +201,7 @@ function Test-Installer {
 
 if ($Help) {
     Write-Output "Usage: install.ps1 $InstallOptions"
-    Write-Output '  [-Version VERSION] [-Arch ARCH] [-Os OS] [-Libc LIBC] [-BaseUrl HTTPS_URL] [-Force] [-SelfTest]'
+    Write-Output '  [-Version VERSION] [-Arch ARCH] [-Os OS] [-Libc LIBC] [-BaseUrl HTTPS_URL] [-Force]'
     exit 0
 }
 if ($SelfTest) {
@@ -238,7 +267,7 @@ if ($Check) {
     exit 0
 }
 Assert-Destination $Destination $Force.IsPresent
-$Stage = New-DownloadStage
+$Stage = New-InstallerStage
 try {
     if ($Version -ceq 'latest') {
         $Pointer = [IO.Path]::Combine($Stage, 'latest')
@@ -253,8 +282,6 @@ try {
     Save-Https "$ReleaseUrl/$ChecksumsFile" $Manifest 1048576
     $Expected = Get-ManifestDigest $Manifest $ArchiveName
     Save-Https "$ReleaseUrl/$ArchiveName" $Archive 268435456
-    Assert-Digest $Archive $Expected
-    if ($Ext -eq 'zip') { Read-ZipPayload $Archive $Stage $ArchiveBin }
-    else { Read-TarPayload $Stage $ArchiveBin }
+    Expand-VerifiedPayload $Stage $Expected $Ext $ArchiveBin
     Install-VerifiedPayload ([IO.Path]::Combine($Stage, 'payload')) $Destination $Force.IsPresent
 } finally { [IO.Directory]::Delete($Stage, $true) }

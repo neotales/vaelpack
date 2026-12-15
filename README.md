@@ -154,7 +154,7 @@ Use `--install-dir` / `-InstallDir` to select the bin directory directly, `--pre
 to install under a prefix's `bin`, or `--system` / `-System` for the OS-wide directory. Without
 these flags, installers try `<APP>_INSTALL_DIR`, then `XDG_BIN_HOME`, then the platform default.
 Use `--help` / `-Help` for other options, `--check` / `-Check` to preview without downloading,
-and `--self-test` / `-SelfTest` on release installers to verify their offline checks.
+and `--self-test` / `-SelfTest` to verify installer checks offline without installing.
 
 ## GoReleaser & GoReleaser Pro Capabilities
 

@@ -1,6 +1,6 @@
 use crate::{Error, Package, Project, RemoteInstallerMetadata, io};
 use regex::Regex;
-use std::{fs, path::Path, sync::LazyLock};
+use std::{fmt::Write as _, fs, path::Path, sync::LazyLock};
 use vaelpack_archive::installer;
 
 const TEMPLATE: &str = "{name}-{version}-{os}-{arch}{libc_suffix}.{ext}";
@@ -24,6 +24,31 @@ static TARGET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\A(linux-(amd64|amd32|arm64|arm32)(-(glibc|musl))?|(macos|windows)-(amd64|amd32|arm64|arm32))\z")
         .expect("valid installer target pattern")
 });
+
+// Embed small, deterministic fixtures so the standalone self-tests don't depend
+// on platform-specific tar creation flags or on permissions to create links.
+fn self_test_tar(extra: Option<(&str, tar::EntryType)>) -> std::io::Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    let mut sample = tar::Header::new_ustar();
+    sample.set_mode(0o644);
+    sample.set_size(5);
+    tar.append_data(&mut sample, "sample", &b"hello"[..])?;
+    if let Some((name, kind)) = extra {
+        let mut header = tar::Header::new_ustar();
+        // Bypass the writer's safe-path checks for these inert test entries.
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_entry_type(kind);
+        header.set_mode(0o644);
+        header.set_size(0);
+        if kind.is_symlink() {
+            header.set_link_name("sample")?;
+        }
+        header.set_cksum();
+        tar.append(&header, std::io::empty())?;
+    }
+    tar.into_inner()?.finish()
+}
 
 pub(crate) fn is_release(package: &Package) -> bool {
     package
@@ -165,6 +190,29 @@ impl<'a> Release<'a> {
             &self.env_prefix,
         ));
         settings.push(("ReleaseTargets", &self.targets));
+        let mut fixtures = Vec::new();
+        for (key, entry) in [
+            ("TestTarGood", None),
+            (
+                "TestTarTraversal",
+                Some(("../escape", tar::EntryType::Regular)),
+            ),
+            ("TestTarAbsolute", Some(("/abs", tar::EntryType::Regular))),
+            ("TestTarLink", Some(("link", tar::EntryType::Symlink))),
+        ] {
+            let bytes = self_test_tar(entry)
+                .map_err(|e| io("cannot create installer self-test fixture", output, e))?;
+            let mut encoded = String::new();
+            for byte in bytes {
+                if format == "remote-sh" {
+                    let _ = write!(encoded, "\\0{byte:03o}");
+                } else {
+                    let _ = write!(encoded, "{byte:02x}");
+                }
+            }
+            fixtures.push((key, encoded));
+        }
+        settings.extend(fixtures.iter().map(|(key, value)| (*key, value.as_str())));
         let script = if format == "remote-sh" {
             installer::bash(&settings, include_str!("installer/release.sh"))
         } else {

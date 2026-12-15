@@ -73,14 +73,26 @@ resolve_destination() {
 }
 
 check_destination() {
-    local dir=$bin_dir
-    # Check lexically, so trailing slashes or '/.' cannot hide a symlink.
+    local dir=$bin_dir link first=1
+    # Do not let a trailing dot or a parent component disguise the bin directory.
+    case "$dir/" in */../*) die 'bin path contains a parent component' ;; esac
+    while [[ "$dir" = */. ]]; do
+        dir=${dir%/.}
+        while [[ "$dir" = */ && "$dir" != / ]]; do dir=${dir%/}; done
+    done
     while [[ -n "$dir" ]]; do
-        case "$host_os:$dir" in
-            macos:/tmp|macos:/var|macos:/etc) ;; # macOS system aliases
-            *) [[ ! -L "$dir" ]] || die 'bin directory or its parent is a symlink' ;;
-        esac
+        if [[ -L "$dir" ]]; then
+            case "$first:$host_os:$dir" in
+                0:macos:/tmp|0:macos:/var|0:macos:/etc)
+                    link=$(readlink "$dir" && printf '.') || die 'cannot read macOS system symlink'
+                    link=${link%$'\n.'}
+                    [[ "$link" = "private$dir" || "$link" = "/private$dir" ]] ||
+                        die 'unexpected macOS system symlink target' ;;
+                *) die 'bin directory or its parent is a symlink' ;;
+            esac
+        fi
         [[ ! -e "$dir" || -d "$dir" ]] || die 'bin path is not a directory'
+        first=0
         [[ "$dir" = */* ]] || break
         dir=${dir%/*}
         while [[ "$dir" = */ && "$dir" != / ]]; do dir=${dir%/}; done
@@ -113,8 +125,8 @@ install_payload() {
 }
 
 install_options='[PREFIX | --prefix DIR] [--install-dir DIR | --bin-dir DIR]
-  [--system | --global] [--bin-name NAME] [--check | --dry-run]'
-bin_dir= prefix= bin_name= system=0 check=0 force=0
+  [--system | --global] [--bin-name NAME] [--check | --dry-run | --self-test]'
+bin_dir= prefix= bin_name= system=0 check=0 force=0 self=0
 install_stage= download_stage=
 arg_value() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "missing value for $1"; }
 parse_install_option() {
@@ -125,6 +137,7 @@ parse_install_option() {
         --bin-name) arg_value "$@"; bin_name=$2; consumed=2 ;;
         --system|--global) system=1 ;;
         --check|--dry-run) check=1 ;;
+        --self-test) self=1 ;;
         --) [[ $# = 2 && -z "$prefix" && -n "$2" ]] || die 'expected one positional prefix'; prefix=$2; consumed=2 ;;
         -*) return 1 ;;
         *) [[ -z "$prefix" && -n "$1" ]] || die 'unexpected positional prefix'; prefix=$1 ;;

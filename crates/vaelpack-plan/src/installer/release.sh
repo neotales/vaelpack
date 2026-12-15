@@ -120,20 +120,35 @@ extract_payload() (
     [[ -s payload ]] || die 'empty archive executable'
 )
 
+extract_verified_payload() {
+    verify_digest "$download_stage/archive" "$1" || exit 1
+    archive_tool
+    extract_payload
+}
+
+test_tar_rejection() {
+    local error
+    printf '%b' "$1" > "$download_stage/archive"
+    if error=$( (extract_verified_payload "$(hash_file "$download_stage/archive")") 2>&1); then
+        die "archive self-test expected rejection: $2"
+    fi
+    [[ "$error" = *"$2"* && ! -e "$download_stage/payload" ]] || die "archive self-test failed: $error"
+}
+
 self_test() {
     new_stage
     local digest=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
-    printf hello > "$download_stage/selftest"
-    verify_digest "$download_stage/selftest" "$digest"
-    if (verify_digest "$download_stage/selftest" "wrong") 2>/dev/null; then die 'checksum self-test failed'; fi
-    for path in ../escape /etc/evil C:/evil 'dir\evil' dir/../evil; do
-        if safe_entry "$path"; then die 'traversal self-test failed'; fi
-    done
-    ext=tar.gz archive_bin=selftest
-    archive_tool
-    (cd -- "$download_stage" && "$tool" -czf archive selftest)
-    extract_payload
+    local error
+    ext=tar.gz archive_bin=sample
+    printf '%b' "$TestTarGood" > "$download_stage/archive"
+    if error=$( (extract_verified_payload "wrong") 2>&1); then die 'checksum self-test failed'; fi
+    [[ "$error" = 'SHA-256 mismatch' && ! -e "$download_stage/payload" ]] || die 'checksum self-test failed'
+    extract_verified_payload "$(hash_file "$download_stage/archive")"
     verify_digest "$download_stage/payload" "$digest"
+    rm -- "$download_stage/payload"
+    test_tar_rejection "$TestTarTraversal" 'unsafe archive path'
+    test_tar_rejection "$TestTarAbsolute" 'unsafe archive path'
+    test_tar_rejection "$TestTarLink" 'archive contains a link'
     printf 'Self-test passed (SHA-256 and archive paths)\n'
 }
 
@@ -143,9 +158,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --help|-h)
             printf 'Usage: install.sh %s\n%s\n' "$install_options" \
-                '  [--version VERSION] [--arch ARCH] [--os OS] [--libc LIBC] [--base-url HTTPS_URL] [--force] [--self-test]'
+                '  [--version VERSION] [--arch ARCH] [--os OS] [--libc LIBC] [--base-url HTTPS_URL] [--force]'
             exit 0 ;;
-        --self-test) self=1; shift ;;
         --force) force=1; shift ;;
         --version) arg_value "$@"; version=$2; shift 2 ;;
         --arch) arg_value "$@"; arch=$2; shift 2 ;;
@@ -241,7 +255,5 @@ release_url=$base/v$version
 download "$release_url/$ChecksumsFile" "$download_stage/sums" 1048576
 expected=$(manifest_digest)
 download "$release_url/$archive_name" "$download_stage/archive" 268435456
-verify_digest "$download_stage/archive" "$expected"
-archive_tool
-extract_payload
+extract_verified_payload "$expected"
 install_payload "$download_stage/payload"
