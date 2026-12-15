@@ -23,6 +23,10 @@ on:
         type: boolean
         description: Bypass rust-cache during triage
         default: false
+      require_docker_buildx:
+        type: boolean
+        description: "Fail if Docker/buildx daemon is unavailable (false on nested-container self-hosted runners)"
+        default: false
       log_level:
         type: choice
         description: Diagnostic verbosity
@@ -141,8 +145,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          vjs eng/check-action-pins.vts
-          vjs eng/check-action-pins.test.vts
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          "$BIN_DIR/vjs" eng/check-action-pins.vts
+          VJS_BIN="$BIN_DIR/vjs" "$BIN_DIR/vjs" eng/check-action-pins.test.vts
       - name: Lint workflows with actionlint and zizmor
         shell: bash
         run: |
@@ -162,6 +167,7 @@ jobs:
       PKG_INPUT: ${{ inputs.package }}
       TEST_FILTER: ${{ inputs.test_filter }}
       LOG_LEVEL: ${{ inputs.log_level }}
+      VPACK_REQUIRE_DOCKER_BUILDX: ${{ inputs.require_docker_buildx && '1' || '' }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:

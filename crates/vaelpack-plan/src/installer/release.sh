@@ -29,7 +29,10 @@ new_stage() {
     # Also limit writes when curl receives no Content-Length.
     unset POSIXLY_CORRECT
     set +o posix
-    ulimit -f 262144
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*) ;;
+        *) ulimit -f 262144 ;;
+    esac
 }
 
 hash_file() {
@@ -92,6 +95,10 @@ select_member() {
     "$tool" -tvPf archive > types || die 'cannot list archive types'
     while IFS= read -r entry; do
         IFS= read -r detail <&3 || die 'inconsistent archive listings'
+        if [[ "$host_os" = windows ]]; then
+            entry=${entry%$'\r'}
+            detail=${detail%$'\r'}
+        fi
         safe_entry "$entry" || die 'unsafe archive path (possible traversal)'
         case "$detail" in *' link to '*|*' -> '*) die 'archive contains a link' ;; esac
         case "$detail" in

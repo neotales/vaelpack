@@ -49,8 +49,36 @@ Procedure, for the exact commit being landed:
    On Windows, additionally run the PowerShell installer lanes under both
    Windows PowerShell 5.1 and PowerShell 7 (`powershell` and `pwsh`) so the
    real HTTPS-to-HTTP redirect test executes on each interpreter instead of
-   silently skipping.
+   silently skipping. Windows Git Bash validation is also mandatory:
+   `windows_git_bash_local_and_release_installers` (included in
+   `cargo test --workspace --no-fail-fast`) runs the generated `install.sh`
+   and release shell installer under the real Git Bash (`bash.exe`), the
+   real Windows `System32\tar.exe`, and the real Git `curl`. The test
+   panics loudly when Git Bash is not found on Windows; do not substitute
+   a PowerShell-only run for it.
+
+   The self-hosted `linux-amd64` runner advertises no nested-container
+   runtime (see `$NEOTALES_WORK_DIR/atlas/infra/build-runner.md`), so the
+   default CI lane cannot require a Docker daemon unconditionally: the
+   buildx interop test skips there unless the opt-in
+   `require_docker_buildx` workflow-dispatch input sets
+   `VPACK_REQUIRE_DOCKER_BUILDX=1`. A Docker-capable workstation must
+   therefore run the required mode as a mandatory pre-push/release gate:
+
+   ```sh
+   VPACK_REQUIRE_DOCKER_BUILDX=1 cargo test -p vaelpack --offline --test formats_interop
+   ```
+
+   In required mode, a missing `docker`, a missing daemon
+   (`docker info`), or a missing buildx fails loudly with diagnostics
+   instead of skipping; the `linux/arm/v7` and `linux/arm64` OCI platform
+   descriptors are then asserted unconditionally.
 4. Record the target (from `atlas/eng/vars`), commit, interpreter/toolchain
    versions, and exact command outcomes in the change description. If any
    required lane fails or is skipped, fix and re-run; do not merge on an
    unverified platform.
+
+`release.yml` relies on GitHub tag protection / immutable tags configured
+in the repository settings: the workflow verifies tag identity before
+promotion, but that check is not atomic with promotion, so protected or
+immutable release tags in repo settings are the enforcement backstop.

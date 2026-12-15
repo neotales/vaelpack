@@ -138,7 +138,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          vjs eng/check-action-pins.vts
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          "$BIN_DIR/vjs" eng/check-action-pins.vts
+          VJS_BIN="$BIN_DIR/vjs" "$BIN_DIR/vjs" eng/check-action-pins.test.vts
           actionlint .github/workflows/*.yml
           zizmor --offline --min-severity medium .github/workflows
   codeql:

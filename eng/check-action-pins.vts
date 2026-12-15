@@ -578,19 +578,101 @@ export function checkFile(rel: string, content: string, errors: string[]): numbe
       if (owner) owner.cacheRefs.push(ref);
     }
     if (ref.startsWith('actions/checkout@')) {
-      const stepIndent = l.isSeq ? l.seqIndent : l.keyIndent;
-      let found = false;
+      // Locate the FULL step block containing this `uses:` line, scanning
+      // both before and after it (`with:` may precede `uses:`). The block
+      // ends at the next sequence item at <= stepSeqIndent or the next
+      // non-sequence line at <= stepSeqIndent. Only direct step keys at
+      // stepKeyIndent are inspected, and only the direct `with:` mapping
+      // (never `env:` or any other mapping) may satisfy the requirement.
+      let stepSeqIndent: number;
+      let blockStart = l.idx;
+      if (l.isSeq) {
+        stepSeqIndent = l.seqIndent;
+      } else {
+        // Find the step's opening sequence line by scanning backwards for
+        // the nearest sequence item shallower than this key's indent,
+        // stopping at a shallower non-sequence parent key.
+        stepSeqIndent = l.keyIndent - 1;
+        for (let j = l.idx - 1; j >= 0; j--) {
+          const ahead = logical[j];
+          if (!meaningful(ahead)) continue;
+          if (ahead.isSeq && ahead.seqIndent < l.keyIndent) {
+            stepSeqIndent = ahead.seqIndent;
+            break;
+          }
+          if (!ahead.isSeq && ahead.keyIndent < l.keyIndent) break;
+        }
+      }
+      for (let j = l.idx - 1; j >= 0; j--) {
+        const ahead = logical[j];
+        if (!meaningful(ahead)) continue;
+        // The first sequence item at stepSeqIndent met when scanning back
+        // from a non-sequence `uses:` is this step's own opening line
+        // (include it, then stop); for a sequence `uses:` the opening is
+        // the line itself, so any earlier such item is the previous step.
+        if (ahead.isSeq && ahead.seqIndent === stepSeqIndent && !l.isSeq) {
+          blockStart = j;
+          break;
+        }
+        if (ahead.isSeq && ahead.seqIndent <= stepSeqIndent) break;
+        if (!ahead.isSeq && ahead.keyIndent <= stepSeqIndent) break;
+        blockStart = j;
+      }
+      let blockEnd = logical.length;
       for (let j = l.idx + 1; j < logical.length; j++) {
         const ahead = logical[j];
         if (!meaningful(ahead)) continue;
-        if (ahead.isSeq && ahead.seqIndent <= stepIndent) break;
-        if (!ahead.isSeq && ahead.keyIndent <= stepIndent) break;
-        if (ahead.key === 'persist-credentials' && ahead.value.trim() === 'false') {
-          found = true;
+        if (ahead.isSeq && ahead.seqIndent <= stepSeqIndent) {
+          blockEnd = j;
+          break;
+        }
+        if (!ahead.isSeq && ahead.keyIndent <= stepSeqIndent) {
+          blockEnd = j;
           break;
         }
       }
-      if (!found) {
+      // Direct step-key indent: the first mapping key in the step block
+      // (the opening sequence line's key when present, else the first
+      // direct key after a bare `-`).
+      let stepKeyIndent: number | null = null;
+      for (let j = blockStart; j < blockEnd; j++) {
+        const ahead = logical[j];
+        if (!meaningful(ahead)) continue;
+        if (ahead.key !== null) {
+          stepKeyIndent = ahead.keyIndent;
+          break;
+        }
+      }
+      let foundFalse = false;
+      let foundBad = false;
+      if (stepKeyIndent !== null) {
+        for (let j = blockStart; j < blockEnd; j++) {
+          const withLine = logical[j];
+          if (!meaningful(withLine) || withLine.key !== 'with') continue;
+          if (withLine.keyIndent !== stepKeyIndent) continue;
+          // Inside `with:`: lines deeper than stepKeyIndent until the
+          // indent returns to <= stepKeyIndent.
+          let withKeyIndent: number | null = null;
+          for (let k = j + 1; k < blockEnd; k++) {
+            const ahead = logical[k];
+            if (!meaningful(ahead)) continue;
+            if (ahead.isSeq && ahead.seqIndent <= stepSeqIndent) break;
+            if (!ahead.isSeq && ahead.keyIndent <= stepKeyIndent) break;
+            if (ahead.isSeq && ahead.seqIndent <= stepKeyIndent) break;
+            if (ahead.key === null) continue;
+            if (withKeyIndent === null) withKeyIndent = ahead.keyIndent;
+            if (ahead.keyIndent !== withKeyIndent) continue;
+            if (ahead.key === 'persist-credentials') {
+              if (ahead.value.trim() === 'false') {
+                foundFalse = true;
+              } else {
+                foundBad = true;
+              }
+            }
+          }
+        }
+      }
+      if (foundBad || !foundFalse) {
         errors.push(
           `${rel}:${l.lineNo}: actions/checkout must set persist-credentials: false`,
         );

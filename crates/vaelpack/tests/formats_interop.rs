@@ -327,24 +327,62 @@ fn oci_matrix_skopeo_and_podman_verify_real_architectures() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn docker_buildx_scratch_image_platform_interop() {
+    // Required mode (workstation pre-push/release gate and the opt-in
+    // `require_docker_buildx` CI lane): see eng/README.md. The self-hosted
+    // linux-amd64 runner does not support nested containers, so default CI
+    // cannot require a Docker daemon unconditionally; when this flag is
+    // set, a missing docker/buildx/daemon must fail loudly, never skip.
+    let require_buildx = std::env::var("VPACK_REQUIRE_DOCKER_BUILDX")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if !tool_on_path("docker") {
+        assert!(
+            !require_buildx,
+            "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker` is not on PATH; \
+             refusing to skip the required buildx interop test"
+        );
         return;
     }
     // Detect headless/no-daemon environments up front only. Once a daemon
     // and buildx are present, every packaging failure below is asserted
     // unconditionally -- never swallowed.
-    let daemon_ok = Command::new("docker")
-        .args(["info"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let info = Command::new("docker").args(["info"]).output();
+    let daemon_ok = info.as_ref().is_ok_and(|o| o.status.success());
     if !daemon_ok {
+        if require_buildx {
+            match &info {
+                Ok(out) => panic!(
+                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker info` failed \
+                     (status: {}):\nstdout: {}\nstderr: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Err(err) => panic!(
+                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker info` could \
+                     not run: {err}"
+                ),
+            }
+        }
         return;
     }
-    let buildx_ok = Command::new("docker")
-        .args(["buildx", "version"])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let buildx = Command::new("docker").args(["buildx", "version"]).output();
+    let buildx_ok = buildx.as_ref().is_ok_and(|o| o.status.success());
     if !buildx_ok {
+        if require_buildx {
+            match &buildx {
+                Ok(out) => panic!(
+                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker buildx \
+                     version` failed (status: {}):\nstdout: {}\nstderr: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                Err(err) => panic!(
+                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker buildx \
+                     version` could not run: {err}"
+                ),
+            }
+        }
         return;
     }
     let dir = tempfile::tempdir().unwrap();

@@ -24,9 +24,37 @@ const HARDEN_SHA = 'a0aec960f8e7f7f2a0335a089fb53d28a4bedeab';
 const CACHE_SHA = 'd1527c8f67ef9af357290475d4af4b0fab8f12e0';
 const ACTION_CACHE_SHA = '9000827ccba6bdab643e8b6fd33ac0654aef8333';
 
+/**
+ * Resolve the verified `vjs` binary to run fixtures with, in priority
+ * order: `VJS_BIN` (fail loudly when set but missing), `execPath`
+ * (the exact binary executing this test script), the non-default
+ * `XDG_BIN_HOME` install, then `vjs` from PATH. The home-directory
+ * `~/.local/bin/vjs` is NEVER prioritized over any of these.
+ */
+export function resolveVjsBin(
+  env: Record<string, string | undefined>,
+  execPath: string,
+  existsFn: (path: string) => boolean,
+): string {
+  const fromEnv = env.VJS_BIN;
+  if (fromEnv) {
+    if (!existsFn(fromEnv)) {
+      throw new Error(`VJS_BIN is set but does not exist: ${fromEnv}`);
+    }
+    return fromEnv;
+  }
+  if (execPath && existsFn(execPath)) {
+    return execPath;
+  }
+  const xdg = env.XDG_BIN_HOME ? join(env.XDG_BIN_HOME, 'vjs') : null;
+  if (xdg && existsFn(xdg)) {
+    return xdg;
+  }
+  return 'vjs';
+}
+
 function vjsBin(): string {
-  const local = join(homedir(), '.local', 'bin', 'vjs');
-  return existsSync(local) ? local : 'vjs';
+  return resolveVjsBin(process.env, process.execPath, existsSync);
 }
 
 function runChecker(dir: string): { code: number; out: string } {
@@ -77,6 +105,61 @@ function expect(
 }
 
 function main(): void {
+  // Unit assertions for resolveVjsBin: the checksum-verified binary
+  // selected by the workflow must win, never ~/.local/bin/vjs by default.
+  const homeBin = join(homedir(), '.local', 'bin', 'vjs');
+  const always = () => true;
+  const never = () => false;
+  expect(
+    'resolveVjsBin: VJS_BIN overrides execPath and XDG_BIN_HOME',
+    resolveVjsBin(
+      { VJS_BIN: '/verified/vjs', XDG_BIN_HOME: '/verified-xdg' },
+      '/exec/vjs',
+      always,
+    ) === '/verified/vjs',
+  );
+  let vjsBinThrew = false;
+  try {
+    resolveVjsBin({ VJS_BIN: '/missing/vjs' }, '/exec/vjs', never);
+  } catch {
+    vjsBinThrew = true;
+  }
+  expect('resolveVjsBin: missing VJS_BIN fails loudly', vjsBinThrew);
+  expect(
+    'resolveVjsBin: execPath overrides non-default XDG_BIN_HOME',
+    resolveVjsBin({ XDG_BIN_HOME: '/nondefault-xdg' }, '/exec/vjs', always) ===
+      '/exec/vjs',
+  );
+  expect(
+    'resolveVjsBin: non-default XDG_BIN_HOME used when execPath missing',
+    resolveVjsBin({ XDG_BIN_HOME: '/nondefault-xdg' }, '', (p) =>
+      p === '/nondefault-xdg/vjs',
+    ) === '/nondefault-xdg/vjs',
+  );
+  expect(
+    'resolveVjsBin: non-default XDG_BIN_HOME used when execPath does not exist',
+    resolveVjsBin({ XDG_BIN_HOME: '/nondefault-xdg' }, '/gone/vjs', (p) =>
+      p === '/nondefault-xdg/vjs',
+    ) === '/nondefault-xdg/vjs',
+  );
+  expect(
+    'resolveVjsBin: empty VJS_BIN ignored, falls back to execPath',
+    resolveVjsBin({ VJS_BIN: '' }, '/exec/vjs', always) === '/exec/vjs',
+  );
+  expect(
+    'resolveVjsBin: falls back to PATH vjs',
+    resolveVjsBin({}, '', never) === 'vjs',
+  );
+  expect(
+    'resolveVjsBin: never returns ~/.local/bin/vjs for a non-default XDG_BIN_HOME',
+    resolveVjsBin({ XDG_BIN_HOME: '/nondefault-xdg' }, '', (p) =>
+      p === '/nondefault-xdg/vjs' || p === homeBin,
+    ) === '/nondefault-xdg/vjs' &&
+      resolveVjsBin({ XDG_BIN_HOME: '/nondefault-xdg' }, '', (p) =>
+        p === '/nondefault-xdg/vjs' || p === homeBin,
+      ) !== homeBin,
+  );
+
   const root = mkdtempSync(join(tmpdir(), 'check-action-pins-test-'));
   try {
     let seq = 0;
@@ -148,6 +231,72 @@ function main(): void {
     expectFail(
       'checkout without persist-credentials fails',
       header(true) + plainJob('test').replace('          persist-credentials: false\n', ''),
+      'persist-credentials: false',
+    );
+
+    // Adversarial checkout credentials: only the direct step `with:`
+    // mapping counts; an `env:` entry must never satisfy the check.
+    const checkoutJob = (stepLines: string): string =>
+      header(true) +
+      [
+        '  test:',
+        '    runs-on: linux-amd64',
+        '    timeout-minutes: 10',
+        '    permissions:',
+        '      contents: read',
+        '    steps:',
+        stepLines,
+        '      - run: echo ok',
+        '',
+      ].join('\n');
+    expectFail(
+      'checkout with: true plus env: false fails',
+      checkoutJob(
+        [
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: true',
+          '        env:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      ),
+      'persist-credentials: false',
+    );
+    expectFail(
+      'checkout without with: plus env: false fails',
+      checkoutJob(
+        [
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        env:',
+          '          persist-credentials: false',
+          '',
+        ].join('\n'),
+      ),
+      'persist-credentials: false',
+    );
+    expectPass(
+      'checkout with: before uses: persist-credentials: false passes',
+      checkoutJob(
+        [
+          '      - with:',
+          '          persist-credentials: false',
+          `        uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '',
+        ].join('\n'),
+      ),
+    );
+    expectFail(
+      'checkout with duplicate false+true persist-credentials fails',
+      checkoutJob(
+        [
+          `      - uses: actions/checkout@${CHECKOUT_SHA} # v7.0.1`,
+          '        with:',
+          '          persist-credentials: false',
+          '          persist-credentials: true',
+          '',
+        ].join('\n'),
+      ),
       'persist-credentials: false',
     );
 

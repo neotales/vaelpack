@@ -11,10 +11,8 @@ use std::{
     time::Duration,
 };
 
-#[cfg(unix)]
 const LOCAL_SH: &str = "dist/install.sh";
 const LOCAL_PS: &str = "dist/install.ps1";
-#[cfg(unix)]
 const REMOTE_SH: &str = "dist/my-app-1.2.3-install.sh";
 const REMOTE_PS: &str = "dist/my-app-1.2.3-install.ps1";
 const PINNED_PS: &str = "dist/pinned.ps1";
@@ -300,9 +298,10 @@ fn start_tls_redirect_server(
     let ready = root.join("tls-ready");
     let count = root.join("tls-count");
     let script = root.join("tls-server.ps1");
+    let cert_pem = root.join("tls-cert.pem");
     fs::write(
         &script,
-        r#"param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile)
+        r#"param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile,[string]$CertFile)
 $ErrorActionPreference='Stop'
 $listener=$null; $cert=$null; $raw=$null; $rsa=$null
 try {
@@ -329,6 +328,7 @@ try {
         [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
     )
 }
+[IO.File]::WriteAllText($CertFile, "-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($raw.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert), 'InsertLineBreaks') + "`n-----END CERTIFICATE-----`n")
 $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port); $listener.Start()
 [IO.File]::WriteAllText($ReadyFile,'ready')
 while($true){
@@ -375,6 +375,8 @@ if($null -ne $rsa){ $rsa.Dispose() }
         .arg(&ready)
         .arg("-CountFile")
         .arg(&count)
+        .arg("-CertFile")
+        .arg(&cert_pem)
         .stdout(std::process::Stdio::from(log_file))
         .stderr(std::process::Stdio::from(log_file_err))
         .spawn()
@@ -988,6 +990,161 @@ function Get-RealInstallItem",
             .unwrap(),
         "reparse point",
     );
+}
+
+#[cfg(windows)]
+fn locate_git_bash() -> PathBuf {
+    let mut tried: Vec<PathBuf> = vec![
+        PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
+        PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"),
+    ];
+    if let Ok(out) = Command::new("git").arg("--exec-path").output() {
+        if out.status.success() {
+            let exec_path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !exec_path.is_empty() {
+                let base = PathBuf::from(&exec_path);
+                // `git --exec-path` -> `../../bin/bash.exe` derivation.
+                tried.push(base.join("../../bin/bash.exe"));
+                let mut cur: Option<&Path> = Some(&base);
+                while let Some(dir) = cur {
+                    tried.push(dir.join("bin/bash.exe"));
+                    tried.push(dir.join("usr/bin/bash.exe"));
+                    tried.push(dir.join("mingw64/bin/bash.exe"));
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+    for candidate in &tried {
+        if candidate.is_file() {
+            return candidate.clone();
+        }
+    }
+    panic!(
+        "Git Bash is required on Windows for \
+         windows_git_bash_local_and_release_installers but was not found; \
+         tried: {tried:?}"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_git_bash_local_and_release_installers() {
+    let root = fixture();
+    let root = root.path();
+    let bash_exe = locate_git_bash();
+    let git_bash = |script: &str| -> Command {
+        let mut command = Command::new(&bash_exe);
+        command.arg(root.join(script));
+        clean_env(&mut command, root);
+        command.env("HOME", root.join("home"));
+        command
+    };
+
+    // 1. Local self-test (exercises the `mklink /J` junction guard).
+    let out = expect_ok(git_bash(LOCAL_SH).arg("--self-test").output().unwrap());
+    assert!(out.contains("Self-test passed"), "{out}");
+
+    // 2. Local install via XDG_BIN_HOME.
+    let xdg = root.join("git-bash-xdg");
+    expect_ok(
+        git_bash(LOCAL_SH)
+            .env("XDG_BIN_HOME", &xdg)
+            .output()
+            .unwrap(),
+    );
+    assert_payload(&xdg, "my-app");
+
+    // 3. Local system install via MY_APP_SYSTEM_BIN_DIR.
+    let system = root.join("git-bash-system");
+    expect_ok(
+        git_bash(LOCAL_SH)
+            .arg("--system")
+            .env("MY_APP_SYSTEM_BIN_DIR", &system)
+            .output()
+            .unwrap(),
+    );
+    assert_payload(&system, "my-app");
+
+    // 4. Release installer preview targets the Windows ZIP asset.
+    let checked = expect_ok(git_bash(REMOTE_SH).arg("--check").output().unwrap());
+    assert!(checked.contains("windows-amd64"), "{checked}");
+    assert!(checked.contains(".zip"), "{checked}");
+
+    // 5. Release self-test through the real Windows System32 tar.exe on
+    // all tar and ZIP fixtures (including the ZIP symlink fixture).
+    let out = expect_ok(git_bash(REMOTE_SH).arg("--self-test").output().unwrap());
+    assert!(
+        out.contains("Self-test passed (SHA-256, tar, and ZIP archive paths)"),
+        "{out}"
+    );
+
+    // 6. Real HTTPS-to-HTTP downgrade redirect refused via Git Bash curl.
+    let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
+    let interpreter = powershells()
+        .into_iter()
+        .next()
+        .expect("PowerShell is required on Windows for the Git Bash TLS redirect test");
+    let (tls_port, mut server, tls_count_file) =
+        start_tls_redirect_server(root, interpreter, plain_port);
+    let cert = root.join("tls-cert.pem");
+    assert!(
+        fs::read_to_string(&cert).is_ok_and(|pem| pem.contains("-----BEGIN CERTIFICATE-----")),
+        "Windows TLS server must write the PEM certificate to {}",
+        cert.display()
+    );
+    let shim = root.join("shim");
+    fs::create_dir_all(&shim).unwrap();
+    fs::write(
+        shim.join("curl"),
+        "#!/usr/bin/env bash\n\
+         if [[ -x /mingw64/bin/curl ]]; then\n\
+         \x20   real_curl=/mingw64/bin/curl\n\
+         elif [[ -x /usr/bin/curl ]]; then\n\
+         \x20   real_curl=/usr/bin/curl\n\
+         else\n\
+         \x20   printf '%s\\n' 'real Git curl not found under /mingw64/bin or /usr/bin' >&2\n\
+         \x20   exit 127\n\
+         fi\n\
+         ca=$TEST_CA\n\
+         if command -v cygpath >/dev/null 2>&1; then\n\
+         \x20   ca=$(cygpath -w -- \"$TEST_CA\")\n\
+         fi\n\
+         exec \"$real_curl\" --cacert \"$ca\" \"$@\"\n",
+    )
+    .unwrap();
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let bash_path =
+        std::env::join_paths(std::iter::once(shim.clone()).chain(std::env::split_paths(&path_var)))
+            .expect("failed to build PATH with the curl shim directory first");
+    let dest = root.join("git-bash-redirect-dest");
+    let base_url = format!("https://127.0.0.1:{tls_port}/download");
+    let output = git_bash(REMOTE_SH)
+        .args(["--base-url", &base_url, "--install-dir"])
+        .arg(&dest)
+        .env("PATH", &bash_path)
+        .env("TEST_CA", &cert)
+        .output()
+        .unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    plain_stop.store(true, Ordering::SeqCst);
+    let _ = plain_thread.join();
+    expect_error(&output, "download failed");
+    assert!(!dest.exists());
+    let https_hits = fs::read_to_string(&tls_count_file)
+        .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
+    assert!(
+        https_hits >= 1,
+        "real TLS server must handle the HTTPS request and return a 302 \
+         redirect to plain HTTP (https_hits >= 1)"
+    );
+    assert_eq!(
+        plain_count.load(Ordering::SeqCst),
+        0,
+        "plain HTTP listener must receive no downgraded request"
+    );
+    assert!(!root.join("executed").exists());
 }
 
 #[cfg(unix)]
