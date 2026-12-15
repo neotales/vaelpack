@@ -2,12 +2,19 @@
 
 use std::{
     fs,
-    path::Path,
-    process::{Command, Output},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
+#[cfg(unix)]
 const LOCAL_SH: &str = "dist/install.sh";
 const LOCAL_PS: &str = "dist/install.ps1";
+#[cfg(unix)]
 const REMOTE_SH: &str = "dist/my-app-1.2.3-install.sh";
 const REMOTE_PS: &str = "dist/my-app-1.2.3-install.ps1";
 const PINNED_PS: &str = "dist/pinned.ps1";
@@ -118,6 +125,213 @@ fn clean_env(command: &mut Command, root: &Path) {
 
 fn assert_payload(dir: &Path, filename: &str) {
     assert_eq!(fs::read(dir.join(filename)).unwrap(), PAYLOAD);
+}
+
+#[cfg(unix)]
+fn tool_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start_plain_listener() -> (
+    u16,
+    Arc<AtomicUsize>,
+    Arc<AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_count = Arc::clone(&count);
+    let thread_stop = Arc::clone(&stop);
+    let handle = std::thread::spawn(move || {
+        while !thread_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok(_) => {
+                    thread_count.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, count, stop, handle)
+}
+
+fn wait_for_file(path: &Path, child: &mut Child) -> bool {
+    for _ in 0..100 {
+        if path.exists() {
+            return true;
+        }
+        if child.try_wait().is_ok_and(|status| status.is_some()) {
+            return path.exists();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    path.exists()
+}
+
+#[cfg(unix)]
+fn start_tls_redirect_server(
+    root: &Path,
+    _interpreter: &str,
+    plain_port: u16,
+) -> Option<(u16, Child, PathBuf)> {
+    let openssl = tool_path("openssl")?;
+    let python3 = tool_path("python3")?;
+    let cert = root.join("tls-cert.pem");
+    let key = root.join("tls-key.pem");
+    let ok = Command::new(&openssl)
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-keyout"])
+        .arg(&key)
+        .args(["-out"])
+        .arg(&cert)
+        .args([
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        return None;
+    }
+    let tls_port = free_port();
+    let ready = root.join("tls-ready");
+    let count = root.join("tls-count");
+    let script = root.join("tls-server.py");
+    fs::write(
+        &script,
+        "import ssl,socket,sys\n\
+         port=int(sys.argv[1]); plain=sys.argv[2]; cert=sys.argv[3]; key=sys.argv[4]; ready=sys.argv[5]; count=sys.argv[6]\n\
+         ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert,key)\n\
+         srv=socket.socket(); srv.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); srv.bind(('127.0.0.1',port)); srv.listen(5)\n\
+         open(ready,'w').write('ready')\n\
+         while True:\n\
+         \x20try:\n\
+         \x20    conn,_=srv.accept()\n\
+         \x20    try:\n\
+         \x20        tls=ctx.wrap_socket(conn,server_side=True)\n\
+         \x20        data=b''\n\
+         \x20        while b'\\r\\n\\r\\n' not in data and len(data)<65536: data+=tls.recv(4096)\n\
+         \x20        open(count,'a').write('req\\n')\n\
+         \x20        tls.sendall(f'HTTP/1.1 302 Found\\r\\nLocation: http://127.0.0.1:{plain}/archive\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n'.encode())\n\
+         \x20        tls.close()\n\
+         \x20    except Exception: pass\n\
+         except Exception: break\n",
+    )
+    .ok()?;
+    let mut child = Command::new(&python3)
+        .arg(&script)
+        .arg(tls_port.to_string())
+        .arg(plain_port.to_string())
+        .arg(&cert)
+        .arg(&key)
+        .arg(&ready)
+        .arg(&count)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if wait_for_file(&ready, &mut child) {
+        Some((tls_port, child, count))
+    } else {
+        let _ = child.kill();
+        None
+    }
+}
+
+#[cfg(windows)]
+fn start_tls_redirect_server(
+    root: &Path,
+    interpreter: &str,
+    plain_port: u16,
+) -> Option<(u16, Child, PathBuf)> {
+    let tls_port = free_port();
+    let ready = root.join("tls-ready");
+    let count = root.join("tls-count");
+    let script = root.join("tls-server.ps1");
+    fs::write(
+        &script,
+        format!(
+            "param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile)\n\
+             $ErrorActionPreference='Stop'\n\
+             $cert = New-SelfSignedCertificate -DnsName '127.0.0.1' -CertStoreLocation 'Cert:\\CurrentUser\\My' -KeyExportPolicy Exportable -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter ((Get-Date).AddDays(1))\n\
+             try {{\n\
+             $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port); $listener.Start()\n\
+             [IO.File]::WriteAllText($ReadyFile,'ready')\n\
+             while($true){{\n\
+             $client=$listener.AcceptTcpClient()\n\
+             try{{\n\
+             $ssl=[Net.Security.SslStream]::new($client.GetStream(),$false)\n\
+             $ssl.AuthenticateAsServer($cert,$false,[Security.Authentication.SslProtocols]::Tls12,$false)\n\
+             $reader=[IO.StreamReader]::new($ssl)\n\
+             $line=$reader.ReadLine()\n\
+             while($null -ne $line -and $line -ne ''){{ $line=$reader.ReadLine() }}\n\
+             [IO.File]::AppendAllText($CountFile,\"req`n\")\n\
+             $resp=\"HTTP/1.1 302 Found`r`nLocation: http://127.0.0.1:$PlainPort/archive`r`nContent-Length: 0`r`nConnection: close`r`n`r`n\"\n\
+             $bytes=[Text.Encoding]::ASCII.GetBytes($resp)\n\
+             $ssl.Write($bytes,0,$bytes.Length); $ssl.Flush(); $ssl.Dispose()\n\
+             }} catch {{}} finally {{ try{{$client.Close()}}catch{{}} }}\n\
+             }}\n\
+             }} finally {{ if($cert){{ Remove-Item (\"Cert:\\CurrentUser\\My\\\"+$cert.Thumbprint) -ErrorAction SilentlyContinue }} }}\n"
+        ),
+    )
+    .ok()?;
+    let mut command = Command::new(interpreter);
+    command.args(["-NoProfile", "-NonInteractive"]);
+    command.args(["-ExecutionPolicy", "Bypass"]);
+    let mut child = command
+        .arg("-File")
+        .arg(&script)
+        .args([
+            "-Port",
+            &tls_port.to_string(),
+            "-PlainPort",
+            &plain_port.to_string(),
+        ])
+        .arg("-ReadyFile")
+        .arg(&ready)
+        .arg("-CountFile")
+        .arg(&count)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if wait_for_file(&ready, &mut child) {
+        Some((tls_port, child, count))
+    } else {
+        let _ = child.kill();
+        None
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn start_tls_redirect_server(
+    _root: &Path,
+    _interpreter: &str,
+    _plain_port: u16,
+) -> Option<(u16, Child, PathBuf)> {
+    None
 }
 
 #[test]
@@ -460,6 +674,7 @@ fn ps_execution(interpreter: &str) {
     assert!(pinned.contains("pinned-prefix"));
     ps_pinned_download_guards(root, interpreter);
     ps_release_zip_install(root, interpreter);
+    ps_release_https_redirect(root, interpreter);
     #[cfg(target_os = "macos")]
     ps_macos_system_aliases(root, interpreter);
     assert!(!root.join("executed").exists());
@@ -530,19 +745,19 @@ fn ps_release_zip_install(root: &Path, interpreter: &str) {
 function Unused-HttpTransport",
     );
     assert_ne!(mocked, release);
+    let mocked = mocked.replace(
+        "function Install-VerifiedPayload",
+        "function Unblock-File([string]$Path) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
+    );
+    assert!(mocked.contains("UNBLOCK_MARKER"));
     fs::write(root.join("release-offline.ps1"), &mocked).unwrap();
     let assets = root.join("release-assets");
     fs::create_dir(&assets).unwrap();
     let archive = "my-app-1.2.3-windows-amd64.zip";
     fs::copy(root.join("dist").join(archive), assets.join(archive)).unwrap();
     let digest = vaelpack_checksum::hash("sha256", &assets.join(archive)).unwrap();
-    fs::write(
-        assets.join("SHA256SUMS.txt"),
-        format!("{digest}  {archive}\n"),
-    )
-    .unwrap();
-    let dest = root.join("zip-dest");
-    let run = || {
+    let unblock_marker = root.join("unblock-marker");
+    let run = |dest: &Path| {
         let mut command = ps(root, interpreter, "release-offline.ps1");
         command
             .args([
@@ -554,16 +769,99 @@ function Unused-HttpTransport",
                 "amd64",
                 "-InstallDir",
             ])
-            .arg(&dest)
-            .env("TEST_RELEASE", &assets);
+            .arg(dest)
+            .env("TEST_RELEASE", &assets)
+            .env("UNBLOCK_MARKER", &unblock_marker);
         command
     };
-    expect_ok(run().output().unwrap());
-    assert_payload(&dest, "my-app.exe");
-    let tampered = format!("{:064}  {archive}\n", 0);
-    fs::write(assets.join("SHA256SUMS.txt"), tampered).unwrap();
-    expect_error(&run().arg("-Force").output().unwrap(), "SHA-256 mismatch");
-    assert_payload(&dest, "my-app.exe");
+    // Tampered checksum into a fresh destination: no payload, no unblock.
+    let bad_dest = root.join("zip-bad-dest");
+    fs::write(
+        assets.join("SHA256SUMS.txt"),
+        format!("{:064}  {archive}\n", 0),
+    )
+    .unwrap();
+    expect_error(&run(&bad_dest).output().unwrap(), "SHA-256 mismatch");
+    assert!(!bad_dest.exists());
+    assert!(!unblock_marker.exists());
+    // Valid checksum into a fresh destination installs; on Windows the
+    // verified payload is unblocked before installation.
+    fs::write(
+        assets.join("SHA256SUMS.txt"),
+        format!("{digest}  {archive}\n"),
+    )
+    .unwrap();
+    let good_dest = root.join("zip-dest");
+    expect_ok(run(&good_dest).output().unwrap());
+    assert_payload(&good_dest, "my-app.exe");
+    if cfg!(windows) {
+        assert!(
+            unblock_marker.exists(),
+            "Windows must unblock verified payload"
+        );
+    }
+}
+
+fn ps_release_https_redirect(root: &Path, interpreter: &str) {
+    let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
+    let Some((tls_port, mut server, tls_count_file)) =
+        start_tls_redirect_server(root, interpreter, plain_port)
+    else {
+        plain_stop.store(true, Ordering::SeqCst);
+        let _ = plain_thread.join();
+        return;
+    };
+    let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
+    // ONLY relax certificate validation for the self-signed loopback cert
+    // inside Save-Https; AllowAutoRedirect, the hop loop, and Assert-HttpsUri
+    // remain untouched.
+    let mocked = release.replace(
+        "$Client = [Net.Http.HttpClient]::new($Handler)",
+        "$Handler.ServerCertificateCustomValidationCallback = { param($Sender, $Certificate, $Chain, $SslPolicyErrors) $true }\n    $Client = [Net.Http.HttpClient]::new($Handler)",
+    );
+    assert_ne!(mocked, release);
+    assert!(mocked.contains("AllowAutoRedirect = $false"));
+    let mocked = mocked.replace(
+        "function Install-VerifiedPayload",
+        "function Unblock-File([string]$Path) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
+    );
+    fs::write(root.join("release-redirect.ps1"), &mocked).unwrap();
+    let dest = root.join("ps-redirect-dest");
+    let marker = root.join("ps-redirect-unblock-marker");
+    let base_url = format!("https://127.0.0.1:{tls_port}/download");
+    let output = ps(root, interpreter, "release-redirect.ps1")
+        .args([
+            "-Version",
+            "1.2.3",
+            "-Os",
+            "windows",
+            "-Arch",
+            "amd64",
+            "-InstallDir",
+        ])
+        .arg(&dest)
+        .args(["-BaseUrl", &base_url])
+        .env("UNBLOCK_MARKER", &marker)
+        .output()
+        .unwrap();
+    let _ = server.kill();
+    let _ = server.wait();
+    plain_stop.store(true, Ordering::SeqCst);
+    let _ = plain_thread.join();
+    expect_error(
+        &output,
+        "Download and redirect URLs must use HTTPS without credentials or fragments",
+    );
+    assert!(!dest.exists());
+    assert!(!marker.exists());
+    let tls_count = fs::read_to_string(&tls_count_file)
+        .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
+    assert!(tls_count >= 1, "HTTPS server must receive the TLS request");
+    assert_eq!(
+        plain_count.load(Ordering::SeqCst),
+        0,
+        "plain HTTP listener must receive no downgraded request"
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -922,6 +1220,105 @@ printf 200
         );
     }
 
+    fn host_has_zip_tar_tool() -> bool {
+        if tool_path("bsdtar").is_some() {
+            return true;
+        }
+        Command::new("tar")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).starts_with("bsdtar"))
+    }
+
+    #[test]
+    fn bash_zip_self_test_honest_output_and_branches() {
+        let root = fixture();
+        let root = root.path();
+        if host_has_zip_tar_tool() {
+            let out = expect_ok(bash(root, REMOTE_SH).arg("--self-test").output().unwrap());
+            assert!(
+                out.contains("Self-test passed (SHA-256, tar, and ZIP archive paths)"),
+                "{out}"
+            );
+            return;
+        }
+        // GNU-tar-only host: honest skip message, failing closed on TestZipGood.
+        let out = expect_ok(remote(root).arg("--self-test").output().unwrap());
+        assert!(
+            out.contains(
+                "Self-test passed (SHA-256 and tar archive paths; ZIP self-test skipped: bsdtar unavailable)"
+            ),
+            "{out}"
+        );
+        // With a fake bsdtar shim the real extract_verified_payload path runs:
+        // good ZIP passes, traversal/absolute/link ZIPs are rejected.
+        if tool_path("python3").is_none() && tool_path("unzip").is_none() {
+            return;
+        }
+        mock_bsdtar_zip(root);
+        let out = expect_ok(remote(root).arg("--self-test").output().unwrap());
+        assert!(
+            out.contains("Self-test passed (SHA-256, tar, and ZIP archive paths)"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn bash_release_refuses_real_https_to_http_redirect() {
+        let Some(real_curl) = tool_path("curl") else {
+            return;
+        };
+        let root = fixture();
+        let root = root.path();
+        let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
+        let Some((tls_port, mut server, tls_count_file)) =
+            start_tls_redirect_server(root, "unused", plain_port)
+        else {
+            plain_stop.store(true, Ordering::SeqCst);
+            let _ = plain_thread.join();
+            return;
+        };
+        let cert = root.join("tls-cert.pem");
+        // Minimal curl wrapper: only add --cacert, exec the real system curl
+        // preserving every installer flag.
+        mock_tool(
+            root,
+            "curl",
+            &format!(
+                "#!/usr/bin/env bash\nexec '{}' --cacert \"$TEST_CA\" \"$@\"\n",
+                real_curl.display()
+            ),
+        );
+        let dest = root.join("real-redirect-destination");
+        let base_url = format!("https://127.0.0.1:{tls_port}/download");
+        let output = remote(root)
+            .args([
+                "--base-url",
+                &base_url,
+                "--version",
+                "v1.2.3",
+                "--install-dir",
+            ])
+            .arg(&dest)
+            .env("TEST_CA", &cert)
+            .output()
+            .unwrap();
+        let _ = server.kill();
+        let _ = server.wait();
+        plain_stop.store(true, Ordering::SeqCst);
+        let _ = plain_thread.join();
+        expect_error(&output, "download failed");
+        assert!(!dest.exists());
+        let tls_count = fs::read_to_string(&tls_count_file)
+            .map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count());
+        assert!(tls_count >= 1, "HTTPS server must receive the TLS request");
+        assert_eq!(
+            plain_count.load(Ordering::SeqCst),
+            0,
+            "plain HTTP listener must receive no downgraded request"
+        );
+    }
+
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         use std::io::Write as _;
         let file = fs::File::create(path).unwrap();
@@ -954,7 +1351,18 @@ zip_names() {
 }
 case "$mode" in
     -tPf) zip_names ;;
-    -tvPf) zip_names | while IFS= read -r name; do printf -- '-rw-r--r-- 0/0 0 1970-01-01 00:00 %s\n' "$name"; done ;;
+    -tvPf)
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import sys,zipfile
+for i in zipfile.ZipFile(sys.argv[1]).infolist():
+    mode=(i.external_attr>>16)&0o170000
+    if mode==0o120000: print(f"lrwxr-xr-x 0/0 0 1970-01-01 00:00 {i.filename} -> sample")
+    elif i.filename.endswith("/"): print(f"drwxr-xr-x 0/0 0 1970-01-01 00:00 {i.filename}")
+    else: print(f"-rw-r--r-- 0/0 0 1970-01-01 00:00 {i.filename}")' "$archive"
+        else
+            zip_names | while IFS= read -r name; do printf -- '-rw-r--r-- 0/0 0 1970-01-01 00:00 %s\n' "$name"; done
+        fi
+        ;;
     -xOPf)
         member=$4
         if command -v python3 >/dev/null 2>&1; then

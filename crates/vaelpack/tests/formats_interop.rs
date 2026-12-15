@@ -8,10 +8,12 @@ use sha1::{Digest as _, Sha1};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read as _, Write as _},
+    io::Read as _,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
 };
+#[cfg(target_os = "linux")]
+use std::{io::Write as _, process::Stdio};
 
 /// RFC 4122 DNS namespace UUID bytes.
 const DNS_NAMESPACE: [u8; 16] = [
@@ -26,6 +28,7 @@ fn run_vpack(dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("vpack binary must run")
 }
 
+#[cfg(target_os = "linux")]
 fn tool_on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|paths| {
         std::env::split_paths(&paths).any(|dir| {
@@ -120,10 +123,7 @@ impl Drop for ImageCleanup {
     }
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-#[allow(clippy::too_many_lines)]
-fn oci_matrix_skopeo_and_podman_verify_real_architectures() {
+fn oci_matrix_dist() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let build = root.join("build");
@@ -170,6 +170,12 @@ export default defineConfig({
     );
 
     let dist = root.join("dist");
+    (dir, dist)
+}
+
+#[test]
+fn oci_matrix_platforms_inspect_pure_rust() {
+    let (_dir, dist) = oci_matrix_dist();
     let expected = [
         ("amd64", "amd64", None),
         ("arm64", "arm64", None),
@@ -200,7 +206,13 @@ export default defineConfig({
         );
         assert_eq!(image.config["config"]["Env"][0], "APP_ENV=prod");
     }
+}
 
+#[cfg(target_os = "linux")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn oci_matrix_skopeo_and_podman_verify_real_architectures() {
+    let (_dir, dist) = oci_matrix_dist();
     // Real skopeo verification (present on this host; fail loudly if absent
     // on Linux x86_64 rather than silently skipping).
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -308,6 +320,99 @@ export default defineConfig({
             String::from_utf8_lossy(&images.stdout).trim().is_empty(),
             "loaded image must be cleaned up"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn docker_buildx_scratch_image_platform_interop() {
+    if !tool_on_path("docker") {
+        return;
+    }
+    // Skip gracefully when no builder/daemon is available; a FROM scratch
+    // build otherwise needs no network.
+    let buildx_ok = Command::new("docker")
+        .args(["buildx", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !buildx_ok {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("demo"), b"demo-binary").unwrap();
+    fs::write(
+        root.join("vpack.ts"),
+        r#"
+export default defineConfig({
+  project: { name: "demo", version: "1.0.0" },
+  targets: [{ os: "linux", arch: "amd64" }],
+  artifacts: [{ id: "demo", path: "demo" }],
+  packages: [{
+    format: "docker",
+    artifacts: ["demo"],
+    docker: {
+      image: "example/demo",
+      tags: ["1.0.0"],
+      mode: "buildx",
+      baseImage: "scratch",
+    },
+  }],
+});
+"#,
+    )
+    .unwrap();
+    let out = run_vpack(root, &["package"]);
+    if !out.status.success() {
+        // No builder available in this environment (e.g. daemon unavailable);
+        // the argv is still covered by unit tests with a mock docker binary.
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            stderr.contains("docker buildx")
+                || stderr.contains("builder")
+                || stderr.contains("daemon")
+                || stderr.contains("Cannot connect"),
+            "buildx package failed unexpectedly: {stderr}"
+        );
+        return;
+    }
+    let dist = root.join("dist");
+    let mut candidates: Vec<PathBuf> = fs::read_dir(&dist)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "tar"))
+        .collect();
+    candidates.sort();
+    assert_eq!(candidates.len(), 1, "buildx dist: {candidates:?}");
+    let path = candidates.remove(0);
+    let image = read_oci(&path);
+    let arch = image.platform["architecture"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| image.config["architecture"].as_str().unwrap_or_default());
+    assert_eq!(
+        arch, "amd64",
+        "platform={} config={}",
+        image.platform, image.config
+    );
+    if image.platform.get("os").is_some() {
+        assert_eq!(image.platform["os"], "linux");
+    }
+    if tool_on_path("skopeo") {
+        let source = format!("oci-archive:{}", path.display());
+        let inspected = Command::new("skopeo")
+            .args(["inspect", &source])
+            .output()
+            .unwrap();
+        assert!(
+            inspected.status.success(),
+            "skopeo inspect buildx output failed: {}",
+            String::from_utf8_lossy(&inspected.stderr)
+        );
+        let info: serde_json::Value = serde_json::from_slice(&inspected.stdout).unwrap();
+        assert_eq!(info["Architecture"], "amd64");
+        assert_eq!(info["Os"], "linux");
     }
 }
 

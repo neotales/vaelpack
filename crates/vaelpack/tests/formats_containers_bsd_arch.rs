@@ -111,7 +111,7 @@ export default defineConfig({
     // Dockerfile
     let df = fs::read_to_string(dist.join("demo-dockerfile")).unwrap();
     assert!(df.contains("FROM gcr.io/distroless/static-debian12"));
-    assert!(df.contains("COPY demo /usr/local/bin/demo"));
+    assert!(df.contains("COPY [\"demo\", \"/usr/local/bin/demo\"]"));
 
     // FreeBSD Ports skeleton
     let mut port_tar = tar::Archive::new(GzDecoder::new(

@@ -141,21 +141,48 @@ pub fn write(
                 .map_err(|e| Error::Invalid(format!("cannot write Dockerfile: {e}")))?;
             Ok(())
         }
-        "buildx" => run_buildx(dest, plan, meta, artifacts),
+        "buildx" => run_buildx(dest, plan, meta, artifacts, target),
         "oci" => write_oci_layout_tar(dest, plan, meta, artifacts, target),
         _ => unreachable!(),
     }
 }
 
+/// Validates a docker artifact basename.
+///
+/// # Errors
+/// Returns an error if the name is empty, `.`/`..`, or contains characters
+/// outside ASCII `[A-Za-z0-9._-]`.
+pub fn validate_artifact_filename(name: &str) -> Result<(), Error> {
+    if name.is_empty()
+        || matches!(name, "." | "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(format!("invalid docker artifact filename: {name:?}").into());
+    }
+    Ok(())
+}
+
+fn artifact_filename(art: &Path) -> Result<&str, Error> {
+    let fname = art
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or("invalid docker artifact filename")?;
+    validate_artifact_filename(fname)?;
+    Ok(fname)
+}
+
 /// Renders a clean `Dockerfile` copying all artifacts into `/usr/local/bin/`.
 ///
 /// # Errors
-/// Returns an error if any artifact has an invalid filename.
+/// Returns an error if metadata is invalid or any artifact has an invalid filename.
 pub fn render_dockerfile(
     plan: &Plan,
     meta: &DockerMetadata,
     artifacts: &[PathBuf],
 ) -> Result<String, Error> {
+    validate(meta)?;
     let base = meta.base_image.as_deref().unwrap_or("scratch");
     let mut df = String::new();
     let _ = writeln!(
@@ -175,14 +202,13 @@ pub fn render_dockerfile(
     }
     let mut primary_bin = None;
     for art in artifacts {
-        let fname = art
-            .file_name()
-            .and_then(|v| v.to_str())
-            .ok_or("invalid docker artifact filename")?;
+        let fname = artifact_filename(art)?;
         if primary_bin.is_none() {
             primary_bin = Some(format!("/usr/local/bin/{fname}"));
         }
-        let _ = writeln!(df, "COPY {fname} /usr/local/bin/{fname}");
+        let src = serde_json::to_string(fname).map_err(Error::Json)?;
+        let dst = serde_json::to_string(&format!("/usr/local/bin/{fname}")).map_err(Error::Json)?;
+        let _ = writeln!(df, "COPY [{src}, {dst}]");
     }
     for port in &meta.expose {
         let _ = writeln!(df, "EXPOSE {port}");
@@ -201,12 +227,54 @@ pub fn render_dockerfile(
     Ok(df)
 }
 
+fn validate_platform_part(field: &str, value: &str) -> Result<(), Error> {
+    if value.is_empty()
+        || !value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'_' || b == b'-'
+        })
+    {
+        return Err(format!("invalid docker platform {field}: {value:?}").into());
+    }
+    Ok(())
+}
+
+fn validated_platform(
+    meta: &DockerMetadata,
+    target: Option<&Target>,
+) -> Result<(String, String, Option<String>), Error> {
+    let (os, arch, variant) = resolve_platform(meta, target);
+    validate_platform_part("os", &os)?;
+    validate_platform_part("arch", &arch)?;
+    if let Some(variant) = &variant {
+        validate_platform_part("variant", variant)?;
+    }
+    Ok((os, arch, variant))
+}
+
+fn platform_string(meta: &DockerMetadata, target: Option<&Target>) -> Result<String, Error> {
+    let (os, arch, variant) = validated_platform(meta, target)?;
+    Ok(match &variant {
+        Some(variant) => format!("{os}/{arch}/{variant}"),
+        None => format!("{os}/{arch}"),
+    })
+}
+
 fn run_buildx(
     dest: &Path,
     plan: &Plan,
     meta: &DockerMetadata,
     artifacts: &[PathBuf],
+    target: Option<&Target>,
 ) -> Result<(), Error> {
+    validate(meta)?;
+    let platform = platform_string(meta, target)?;
+    for art in artifacts {
+        validate_artifact_filename(
+            art.file_name()
+                .and_then(|v| v.to_str())
+                .ok_or("invalid docker artifact filename")?,
+        )?;
+    }
     let stage = tempfile::tempdir()
         .map_err(|e| Error::Invalid(format!("cannot create docker build context: {e}")))?;
     let df = render_dockerfile(plan, meta, artifacts)?;
@@ -218,7 +286,12 @@ fn run_buildx(
             .map_err(|e| Error::Invalid(format!("cannot stage docker artifact: {e}")))?;
     }
     let tags = effective_tags(plan, meta);
-    let mut argv = vec!["buildx".to_owned(), "build".to_owned()];
+    let mut argv = vec![
+        "buildx".to_owned(),
+        "build".to_owned(),
+        "--platform".to_owned(),
+        platform,
+    ];
     for tag in &tags {
         argv.push("-t".to_owned());
         argv.push(format!("{}:{tag}", meta.image));
@@ -315,17 +388,26 @@ fn write_oci_layout_tar(
     artifacts: &[PathBuf],
     target: Option<&Target>,
 ) -> Result<(), Error> {
-    let mtime = source_date_epoch().unwrap_or(0);
+    write_oci_layout_tar_with_epoch(dest, plan, meta, artifacts, target, source_date_epoch())
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_oci_layout_tar_with_epoch(
+    dest: &Path,
+    plan: &Plan,
+    meta: &DockerMetadata,
+    artifacts: &[PathBuf],
+    target: Option<&Target>,
+    epoch: Option<u64>,
+) -> Result<(), Error> {
+    let mtime = epoch.unwrap_or(0);
     // 1. Build uncompressed layer tar containing usr/local/bin/<artifact>.
     let mut raw_layer = Vec::new();
     let mut primary_bin = None;
     {
         let mut layer_tar = tar::Builder::new(&mut raw_layer);
         for art in artifacts {
-            let fname = art
-                .file_name()
-                .and_then(|v| v.to_str())
-                .ok_or("invalid oci artifact filename")?;
+            let fname = artifact_filename(art)?;
             if primary_bin.is_none() {
                 primary_bin = Some(format!("/usr/local/bin/{fname}"));
             }
@@ -369,7 +451,7 @@ fn write_oci_layout_tar(
     let layer_digest = sha256_hex(&gz_layer);
 
     // 3. Build OCI Image Config JSON.
-    let (os, arch, variant) = resolve_platform(meta, target);
+    let (os, arch, variant) = validated_platform(meta, target)?;
     let entrypoint: Vec<String> = if !meta.entrypoint.is_empty() {
         meta.entrypoint.clone()
     } else if let Some(bin) = primary_bin {
@@ -411,7 +493,7 @@ fn write_oci_layout_tar(
     if let Some(variant) = &variant {
         cfg_obj["variant"] = serde_json::Value::String(variant.clone());
     }
-    if let Some(created_epoch) = source_date_epoch() {
+    if let Some(created_epoch) = epoch {
         cfg_obj["created"] = serde_json::Value::String(rfc3339_utc(created_epoch));
     }
     if let Some(wd) = &meta.workdir {
@@ -529,27 +611,13 @@ fn effective_tags(plan: &Plan, meta: &DockerMetadata) -> Vec<String> {
     }
 }
 
-/// Current process uid/gid for outer OCI tar entries so non-root tools
-/// (e.g. `skopeo inspect oci-archive:...`) can untar without `chown` to root.
-#[cfg(unix)]
-fn current_ids() -> (u32, u32) {
-    use std::os::unix::fs::MetadataExt as _;
-    std::fs::metadata(".").map_or((0, 0), |m| (m.uid(), m.gid()))
-}
-
-#[cfg(not(unix))]
-fn current_ids() -> (u32, u32) {
-    (0, 0)
-}
-
 fn append_tar_dir(builder: &mut tar::Builder<File>, path: &str, mtime: u64) -> Result<(), Error> {
     let mut header = tar::Header::new_gnu();
     header.set_size(0);
     header.set_mode(0o755);
     header.set_mtime(mtime);
-    let (uid, gid) = current_ids();
-    header.set_uid(u64::from(uid));
-    header.set_gid(u64::from(gid));
+    header.set_uid(0);
+    header.set_gid(0);
     username_header(&mut header);
     header.set_entry_type(tar::EntryType::Directory);
     header.set_cksum();
@@ -685,6 +753,175 @@ mod tests {
             mutate(&mut meta);
             assert!(validate(&meta).is_err(), "expected rejection: {meta:?}");
         }
+    }
+
+    fn test_meta() -> DockerMetadata {
+        DockerMetadata {
+            image: "example/app".into(),
+            tags: vec![],
+            base_image: Some("scratch".into()),
+            entrypoint: vec![],
+            cmd: vec![],
+            workdir: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            expose: vec![],
+            os: None,
+            arch: None,
+            variant: None,
+            mode: None,
+            docker_binary: None,
+        }
+    }
+
+    fn test_plan() -> Plan {
+        serde_json::from_str(r#"{"schema":1,"project":{"name":"demo","version":"1.0.0"}}"#).unwrap()
+    }
+
+    #[test]
+    fn render_dockerfile_rejects_adversarial_filenames_and_invalid_metadata() {
+        let plan = test_plan();
+        for name in [
+            "evil\nRUN id",
+            "a b",
+            "\"quoted\"",
+            "[bracket]",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a\\b",
+            "a\rb",
+            "a\tb",
+        ] {
+            assert!(
+                validate_artifact_filename(name).is_err(),
+                "filename {name:?} must be rejected"
+            );
+        }
+        for name in ["demo", "my-app_1.2", "a.b-c_d"] {
+            assert!(validate_artifact_filename(name).is_ok(), "{name:?}");
+        }
+        for bad in ["evil\nRUN id", "a b", "\"q\"", "[x]", ".."] {
+            assert!(
+                render_dockerfile(&plan, &test_meta(), &[PathBuf::from(bad)]).is_err(),
+                "render must reject {bad:?}"
+            );
+        }
+        let mut meta = test_meta();
+        meta.base_image = Some("scratch\nRUN evil".into());
+        assert!(render_dockerfile(&plan, &meta, &[PathBuf::from("demo")]).is_err());
+        let df = render_dockerfile(&plan, &test_meta(), &[PathBuf::from("demo")]).unwrap();
+        assert!(
+            df.contains("COPY [\"demo\", \"/usr/local/bin/demo\"]"),
+            "{df}"
+        );
+    }
+
+    #[test]
+    fn platform_strings_for_all_targets() {
+        for (arch, expected) in [
+            ("amd64", "linux/amd64"),
+            ("arm64", "linux/arm64"),
+            ("arm32", "linux/arm/v7"),
+            ("amd32", "linux/386"),
+        ] {
+            let mut meta = test_meta();
+            meta.arch = Some(arch.into());
+            assert_eq!(platform_string(&meta, None).unwrap(), expected);
+            let target = Target {
+                os: "linux".into(),
+                arch: arch.into(),
+                abi: None,
+            };
+            let meta2 = test_meta();
+            assert_eq!(platform_string(&meta2, Some(&target)).unwrap(), expected);
+        }
+        let mut meta = test_meta();
+        meta.os = Some("linux;rm".into());
+        assert!(platform_string(&meta, None).is_err());
+        meta.os = Some("linux".into());
+        meta.arch = Some("amd64/../evil".into());
+        assert!(platform_string(&meta, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn buildx_argv_includes_platform_via_mock_docker() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (arch, expected) in [
+            ("amd64", "linux/amd64"),
+            ("arm64", "linux/arm64"),
+            ("arm32", "linux/arm/v7"),
+            ("amd32", "linux/386"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("demo");
+            fs::write(&bin, b"demo").unwrap();
+            let record = dir.path().join("argv.txt");
+            let mock = dir.path().join("fake-docker");
+            fs::write(
+                &mock,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                    record.display()
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut meta = test_meta();
+            meta.mode = Some("buildx".into());
+            meta.arch = Some(arch.into());
+            meta.docker_binary = Some(mock.to_string_lossy().into_owned());
+            let target = Target {
+                os: "linux".into(),
+                arch: arch.into(),
+                abi: None,
+            };
+            run_buildx(
+                &dir.path().join("out.oci.tar"),
+                &test_plan(),
+                &meta,
+                &[bin],
+                Some(&target),
+            )
+            .unwrap();
+            let argv = fs::read_to_string(&record).unwrap();
+            assert!(
+                argv.contains(&format!("--platform\n{expected}\n")),
+                "arch={arch} argv:\n{argv}"
+            );
+        }
+    }
+
+    #[test]
+    fn oci_outer_tar_is_reproducible_with_fixed_ids() {
+        let make = |epoch: u64| {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("demo");
+            fs::write(&bin, b"\x7fELF-demo").unwrap();
+            let out = dir.path().join("out.oci.tar");
+            write_oci_layout_tar_with_epoch(
+                &out,
+                &test_plan(),
+                &test_meta(),
+                &[bin],
+                None,
+                Some(epoch),
+            )
+            .unwrap();
+            let bytes = fs::read(&out).unwrap();
+            let mut archive = tar::Archive::new(std::io::Cursor::new(&bytes));
+            for entry in archive.entries().unwrap() {
+                let entry = entry.unwrap();
+                assert_eq!(entry.header().uid().unwrap(), 0);
+                assert_eq!(entry.header().gid().unwrap(), 0);
+            }
+            bytes
+        };
+        let a = make(1_700_000_000);
+        let b = make(1_700_000_000);
+        assert_eq!(a, b, "OCI tar must be byte-for-byte reproducible");
     }
 
     #[test]

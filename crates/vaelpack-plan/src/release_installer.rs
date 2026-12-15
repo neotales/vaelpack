@@ -54,10 +54,21 @@ fn self_test_zip(entries: &[&str]) -> std::io::Result<Vec<u8>> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    // Unix symlink mode (0o120777 << 16 in external attributes), matching
+    // bsdtar/libarchive link detection.
+    let link_options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .unix_permissions(0o777);
     for entry in entries {
-        writer.start_file(*entry, options)?;
-        let data: &[u8] = if *entry == "sample" { b"hello" } else { b"x" };
-        std::io::Write::write_all(&mut writer, data)?;
+        if *entry == "link" {
+            // add_symlink ORs S_IFLNK into the permissions, producing
+            // external attributes of 0o120777 << 16.
+            writer.add_symlink(*entry, "sample", link_options)?;
+        } else {
+            writer.start_file(*entry, options)?;
+            let data: &[u8] = if *entry == "sample" { b"hello" } else { b"x" };
+            std::io::Write::write_all(&mut writer, data)?;
+        }
     }
     Ok(writer.finish()?.into_inner())
 }
@@ -229,6 +240,7 @@ impl<'a> Release<'a> {
             ("TestZipGood", &["sample"][..]),
             ("TestZipTraversal", &["sample", "../escape"][..]),
             ("TestZipAbsolute", &["sample", "/abs"][..]),
+            ("TestZipLink", &["sample", "link"][..]),
         ] {
             let bytes = self_test_zip(entries)
                 .map_err(|e| io("cannot create installer self-test fixture", output, e))?;
