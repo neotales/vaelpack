@@ -101,6 +101,7 @@ select_member() {
                     [[ -z "$member" ]] || die 'ambiguous archive executable'
                     member=$entry
                 fi ;;
+            h*|l*) die 'archive contains a link' ;;
             *) die 'archive contains a link or special entry' ;;
         esac
         count=$((count + 1))
@@ -136,10 +137,84 @@ test_tar_rejection() {
     [[ "$error" = *"$2"* && ! -e "$download_stage/payload" ]] || die "archive self-test failed: $error"
 }
 
+zip_names() {
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -Z1 "$download_stage/archive" 2>/dev/null
+    else
+        python3 -c 'import sys,zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$download_stage/archive"
+    fi
+}
+
+zip_extract_sample() {
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -p "$download_stage/archive" sample > "$download_stage/payload"
+    else
+        python3 -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read("sample"))' "$download_stage/archive" > "$download_stage/payload"
+    fi
+}
+
+zip_fallback_check() {
+    # Used only when the installer's bsdtar/system-tar ZIP path is unavailable
+    # but unzip or python3 can list the embedded fixture. Entry paths are
+    # validated with the same safe_entry check before any extraction.
+    local entry rejected=
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        if ! safe_entry "$entry"; then
+            rejected='unsafe archive path (possible traversal)'
+            break
+        fi
+    done < <(zip_names)
+    rm -f -- "$download_stage/names" "$download_stage/types"
+    if [[ -n "$1" ]]; then
+        [[ "$rejected" = *"$1"* && ! -e "$download_stage/payload" ]] || die "archive self-test failed: expected ZIP rejection $1"
+    else
+        [[ -z "$rejected" ]] || die "archive self-test failed: $rejected"
+        zip_extract_sample || die 'cannot extract ZIP fixture'
+    fi
+}
+
+test_zip_archive() {
+    local digest error
+    printf '%b' "$1" > "$download_stage/archive"
+    digest=$(hash_file "$download_stage/archive") || die 'cannot hash archive fixture'
+    rm -f -- "$download_stage/payload"
+    if error=$( (ext=zip; archive_bin=sample; extract_verified_payload "0000000000000000000000000000000000000000000000000000000000000000") 2>&1); then
+        die 'ZIP checksum self-test failed'
+    fi
+    [[ "$error" = 'SHA-256 mismatch' && ! -e "$download_stage/payload" ]] || die 'ZIP checksum self-test failed'
+    if error=$( (ext=zip; archive_bin=sample; extract_verified_payload "$digest") 2>&1); then
+        if [[ "$error" = *'ZIP releases require bsdtar'* ]]; then
+            zip_fallback_check "$2"
+        elif [[ -n "$2" ]]; then
+            die "archive self-test expected rejection: $2"
+        else
+            die "archive self-test failed: $error"
+        fi
+    else
+        if [[ "$error" = *'ZIP releases require bsdtar'* ]]; then
+            zip_fallback_check "$2"
+        elif [[ -n "$2" ]]; then
+            [[ "$error" = *"$2"* && ! -e "$download_stage/payload" ]] || die "archive self-test failed: $error"
+        else
+            die "archive self-test failed: $error"
+        fi
+    fi
+    if [[ -z "$2" ]]; then
+        verify_digest "$download_stage/payload" '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824'
+        rm -- "$download_stage/payload"
+    fi
+}
+
 self_test() {
     new_stage
     local digest=2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824
-    local archive_digest error
+    local archive_digest error zip_host host_os
+    case "$(uname -s)" in
+        Linux) host_os=linux ;;
+        Darwin) host_os=macos ;;
+        MINGW*|MSYS*|CYGWIN*) host_os=windows ;;
+        *) host_os=other ;;
+    esac
     ext=tar.gz archive_bin=sample
     printf '%b' "$TestTarGood" > "$download_stage/archive"
     if error=$( (extract_verified_payload "wrong") 2>&1); then die 'checksum self-test failed'; fi
@@ -151,6 +226,15 @@ self_test() {
     test_tar_rejection "$TestTarTraversal" 'unsafe archive path'
     test_tar_rejection "$TestTarAbsolute" 'unsafe archive path'
     test_tar_rejection "$TestTarLink" 'archive contains a link'
+    test_tar_rejection "$TestTarHardlink" 'archive contains a link'
+    zip_host=$host_os
+    if command -v unzip >/dev/null 2>&1 || command -v python3 >/dev/null 2>&1 || command -v bsdtar >/dev/null 2>&1; then
+        test_zip_archive "$TestZipGood" ''
+        test_zip_archive "$TestZipTraversal" 'unsafe archive path'
+        test_zip_archive "$TestZipAbsolute" 'unsafe archive path'
+    elif [[ "$zip_host" = windows ]]; then
+        die 'ZIP archive self-test requires unzip or python3 on PATH'
+    fi
     printf 'Self-test passed (SHA-256 and archive paths)\n'
 }
 

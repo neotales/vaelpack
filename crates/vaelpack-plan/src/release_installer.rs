@@ -41,13 +41,25 @@ fn self_test_tar(extra: Option<(&str, tar::EntryType)>) -> std::io::Result<Vec<u
         header.set_entry_type(kind);
         header.set_mode(0o644);
         header.set_size(0);
-        if kind.is_symlink() {
+        if kind.is_symlink() || kind.is_hard_link() {
             header.set_link_name("sample")?;
         }
         header.set_cksum();
         tar.append(&header, std::io::empty())?;
     }
     tar.into_inner()?.finish()
+}
+
+fn self_test_zip(entries: &[&str]) -> std::io::Result<Vec<u8>> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for entry in entries {
+        writer.start_file(*entry, options)?;
+        let data: &[u8] = if *entry == "sample" { b"hello" } else { b"x" };
+        std::io::Write::write_all(&mut writer, data)?;
+    }
+    Ok(writer.finish()?.into_inner())
 }
 
 pub(crate) fn is_release(package: &Package) -> bool {
@@ -199,8 +211,26 @@ impl<'a> Release<'a> {
             ),
             ("TestTarAbsolute", Some(("/abs", tar::EntryType::Regular))),
             ("TestTarLink", Some(("link", tar::EntryType::Symlink))),
+            ("TestTarHardlink", Some(("hard", tar::EntryType::Link))),
         ] {
             let bytes = self_test_tar(entry)
+                .map_err(|e| io("cannot create installer self-test fixture", output, e))?;
+            let mut encoded = String::new();
+            for byte in bytes {
+                if format == "remote-sh" {
+                    let _ = write!(encoded, "\\0{byte:03o}");
+                } else {
+                    let _ = write!(encoded, "{byte:02x}");
+                }
+            }
+            fixtures.push((key, encoded));
+        }
+        for (key, entries) in [
+            ("TestZipGood", &["sample"][..]),
+            ("TestZipTraversal", &["sample", "../escape"][..]),
+            ("TestZipAbsolute", &["sample", "/abs"][..]),
+        ] {
+            let bytes = self_test_zip(entries)
                 .map_err(|e| io("cannot create installer self-test fixture", output, e))?;
             let mut encoded = String::new();
             for byte in bytes {

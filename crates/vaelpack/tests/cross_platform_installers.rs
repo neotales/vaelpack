@@ -121,6 +121,25 @@ fn assert_payload(dir: &Path, filename: &str) {
 }
 
 #[test]
+fn cli_version_flags_print_name_and_version() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vpack"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            format!("vpack {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
 fn installer_outputs_coexist_and_powershell_contains_required_guards() {
     let root = fixture();
     let root = root.path();
@@ -738,6 +757,7 @@ mod unix {
             r#"#!/usr/bin/env bash
 set -eu
 [[ "$1" = -q ]] || exit 10
+printf '%s\n' "$@" >> "$MOCK/curl-args"
 proto= redir=
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -878,6 +898,118 @@ printf 200
             fs::read_to_string(root.join("calls")).unwrap(),
             "https://example.org/download/latest.txt\n"
         );
+        // curl must be pinned to HTTPS for both the initial request and any
+        // redirect; the mock also exits non-zero unless both flags are exact.
+        let curl_args = fs::read_to_string(root.join("curl-args")).unwrap();
+        let curl_arg_lines: Vec<&str> = curl_args.lines().collect();
+        assert!(
+            curl_arg_lines
+                .windows(2)
+                .any(|pair| pair == ["--proto", "=https"]),
+            "{curl_args}"
+        );
+        assert!(
+            curl_arg_lines
+                .windows(2)
+                .any(|pair| pair == ["--proto-redir", "=https"]),
+            "{curl_args}"
+        );
+        assert!(
+            fs::read_to_string(root.join("redirect"))
+                .unwrap()
+                .contains("http://"),
+            "redirect fixture must downgrade to http://"
+        );
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+        let file = fs::File::create(path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn mock_bsdtar_zip(root: &Path) {
+        // Minimal bsdtar stand-in backed by python3 or unzip: lists entry
+        // names verbatim and streams one member, like real bsdtar would.
+        mock_tool(
+            root,
+            "bsdtar",
+            r#"#!/usr/bin/env bash
+set -eu
+mode=$1
+archive=$2
+zip_names() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys,zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$archive"
+    else
+        unzip -Z1 "$archive"
+    fi
+}
+case "$mode" in
+    -tPf) zip_names ;;
+    -tvPf) zip_names | while IFS= read -r name; do printf -- '-rw-r--r-- 0/0 0 1970-01-01 00:00 %s\n' "$name"; done ;;
+    -xOPf)
+        member=$4
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import sys,zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$archive" "$member"
+        else
+            unzip -p "$archive" "$member"
+        fi
+        ;;
+    *) exit 9 ;;
+esac
+"#,
+        );
+    }
+
+    #[test]
+    fn bash_release_rejects_adversarial_zip() {
+        let has_zip_tool = ["unzip", "python3"]
+            .iter()
+            .any(|tool| Command::new(tool).arg("--version").output().is_ok());
+        if !has_zip_tool {
+            return;
+        }
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        mock_bsdtar_zip(root);
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        let archive_name = "my-app-1.2.3-windows-amd64.zip";
+        let archive = release.join(archive_name);
+        let dest = root.join("zip-dest");
+        let staged = root.join("zip-temp");
+        fs::create_dir(&staged).unwrap();
+        let run = || {
+            let mut cmd = remote(root);
+            cmd.args(["--os", "windows", "--version", "v1.2.3", "--install-dir"])
+                .arg(&dest)
+                .env("TMPDIR", &staged);
+            cmd
+        };
+        // A well-formed ZIP installs through the same path.
+        write_zip(&archive, &[("my-app.exe", PAYLOAD)]);
+        manifest(&release, &[archive_name]);
+        expect_ok(run().output().unwrap());
+        assert_payload(&dest, "my-app.exe");
+        fs::remove_file(dest.join("my-app.exe")).unwrap();
+        for evil in ["../escape", "/abs"] {
+            write_zip(&archive, &[("my-app.exe", PAYLOAD), (evil, b"x")]);
+            manifest(&release, &[archive_name]);
+            expect_error(&run().output().unwrap(), "unsafe archive path");
+            assert!(!dest.join("my-app.exe").exists());
+            assert!(!root.join("escape").exists());
+            assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
+        }
+        assert!(!root.join("executed").exists());
     }
 
     fn invalid_tar(archive: &Path, entry: &str, kind: tar::EntryType) {

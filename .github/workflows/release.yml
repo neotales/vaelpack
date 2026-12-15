@@ -162,8 +162,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          target/release/vpack --version || target/release/vpack --help
-          target/release/vpack-notify --help
+          test "$(target/release/vpack --version)" = "vpack ${VER}"
+          target/release/vpack -V >/dev/null
+          test "$(target/release/vpack-notify --version)" = "vpack-notify ${VER}"
+          target/release/vpack-notify -V >/dev/null
           bash release/install.sh --self-test
           bash release/install.sh --check
           rm -rf /tmp/vpack-smoke

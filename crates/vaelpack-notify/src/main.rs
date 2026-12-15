@@ -17,6 +17,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or("expected command (try --help)")?;
     match command.as_str() {
+        "--version" | "-V" => {
+            println!("vpack-notify {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "--help" | "-h" => {
             println!(
                 "vpack-notify commands:\n  \

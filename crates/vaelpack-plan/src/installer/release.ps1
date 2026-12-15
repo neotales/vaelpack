@@ -189,12 +189,14 @@ function Test-Installer {
     $Stage = New-InstallerStage
     try {
         Test-ZipArchives $Stage
-        if (Get-Command tar -CommandType Application -ErrorAction SilentlyContinue) {
-            Test-TarArchive $Stage $TestTarGood ''
-            Test-TarArchive $Stage $TestTarTraversal 'Unsafe archive path (possible traversal)'
-            Test-TarArchive $Stage $TestTarAbsolute 'Unsafe archive path (possible traversal)'
-            Test-TarArchive $Stage $TestTarLink 'Archive contains a link or special entry'
+        if (!(Get-Command tar -CommandType Application -ErrorAction SilentlyContinue)) {
+            throw 'tar is required for tar.gz archive self-test'
         }
+        Test-TarArchive $Stage $TestTarGood ''
+        Test-TarArchive $Stage $TestTarTraversal 'Unsafe archive path (possible traversal)'
+        Test-TarArchive $Stage $TestTarAbsolute 'Unsafe archive path (possible traversal)'
+        Test-TarArchive $Stage $TestTarLink 'Archive contains a link or special entry'
+        Test-TarArchive $Stage $TestTarHardlink 'Archive contains a link or special entry'
         Write-Output 'Self-test passed (SHA-256 and archive paths)'
     } finally { [IO.Directory]::Delete($Stage, $true) }
 }

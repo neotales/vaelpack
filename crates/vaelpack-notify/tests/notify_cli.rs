@@ -3,6 +3,25 @@
 use std::{fs, process::Command};
 
 #[test]
+fn version_flag_prints_name_and_version() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vpack-notify"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap().trim(),
+            format!("vpack-notify {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
 fn lists_providers_and_runs_dry_run_for_single_and_batch_payloads() {
     let list = Command::new(env!("CARGO_BIN_EXE_vpack-notify"))
         .arg("providers")

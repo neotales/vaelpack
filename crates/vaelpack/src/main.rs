@@ -53,6 +53,10 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let command = args.next().ok_or("expected a command (try --help)")?;
+    if matches!(command.as_str(), "--version" | "-V") {
+        println!("vpack {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if matches!(command.as_str(), "--help" | "-h") {
         println!(
             "vpack commands:\n  init [--ts|--js|--toml|--yaml] [--name NAME]\n  schema [--dts|--json]\n  plan [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  tui [--config PATH]\n  gui [--config PATH]\n  build [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  package [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  release [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH] [--skip-build] [--skip-publish] [--skip-announce] [--publish-dir PATH] [--publish-forge FORGE --owner OWNER --repo REPO] [--publish-git-repo PATH --file PATH...] [--push] [--dry-run]\n  publish --to dir --out PATH [--config PATH]\n  publish --to git-repo --repo-dir PATH [--dest SUBDIR] --file PATH... [--commit-message MSG] [--push] [--dry-run]\n  publish --to github|gitlab|gitea|forgejo --owner OWNER --repo REPO --tag TAG --token-env NAME --title TITLE --notes-file PATH --asset PATH... [--api-base HTTPS_URL] [--draft] [--prerelease] [--dry-run]
