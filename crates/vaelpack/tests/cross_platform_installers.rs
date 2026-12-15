@@ -1071,6 +1071,12 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
          fi\n",
     )
     .unwrap();
+    let shim_env = root.join("shim-env.sh");
+    fs::write(
+        &shim_env,
+        "export PATH=\"$(cygpath -u -- \"$SHIM_DIR\"):$PATH\"\n",
+    )
+    .unwrap();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let bash_path =
         std::env::join_paths(std::iter::once(shim.clone()).chain(std::env::split_paths(&path_var)))
@@ -1085,6 +1091,8 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
         .args(["--base-url", &base_url, "--install-dir"])
         .arg(&dest)
         .env("PATH", &bash_path)
+        .env("BASH_ENV", &shim_env)
+        .env("SHIM_DIR", &shim)
         .env("TEST_CA", &cert)
         .output()
         .unwrap();
@@ -1099,7 +1107,8 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
     assert!(
         https_hits >= 1,
         "real TLS server must handle the HTTPS request and return a 302 \
-         redirect to plain HTTP (https_hits >= 1)"
+         redirect to plain HTTP (https_hits >= 1); stderr: {}",
+        String::from_utf8_lossy(&output.stderr),
     );
     assert_eq!(
         plain_count.load(Ordering::SeqCst),
