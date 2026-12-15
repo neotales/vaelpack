@@ -300,6 +300,9 @@ $req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
     [System.Security.Cryptography.HashAlgorithmName]::SHA256,
     [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
 )
+$san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+$san.AddIpAddress([Net.IPAddress]::Loopback)
+$req.CertificateExtensions.Add($san.Build())
 $raw = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5), [DateTimeOffset]::UtcNow.AddHours(1))
 $pfx = $raw.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, "pw")
 $cert = $null
@@ -1060,7 +1063,12 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
          if command -v cygpath >/dev/null 2>&1; then\n\
          \x20   ca=$(cygpath -w -- \"$TEST_CA\")\n\
          fi\n\
-         exec \"$real_curl\" --cacert \"$ca\" \"$@\"\n",
+         if [[ \"${1:-}\" = -q ]]; then\n\
+         \x20   shift\n\
+         \x20   exec \"$real_curl\" -q --ssl-no-revoke --cacert \"$ca\" \"$@\"\n\
+         else\n\
+         \x20   exec \"$real_curl\" --ssl-no-revoke --cacert \"$ca\" \"$@\"\n\
+         fi\n",
     )
     .unwrap();
     let path_var = std::env::var_os("PATH").unwrap_or_default();
