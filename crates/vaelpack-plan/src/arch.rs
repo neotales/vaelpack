@@ -45,8 +45,8 @@ impl CanonicalArch {
         match raw.trim().to_ascii_lowercase().as_str() {
             "amd64" | "x86_64" | "x64" | "x86-64" | "64bit" => Some(Self::Amd64),
             "arm64" | "aarch64" => Some(Self::Arm64),
-            "x86" | "386" | "i386" | "i686" | "ia32" | "32bit" => Some(Self::X86),
-            "arm" | "armv7" | "armv7l" | "armv7hl" | "armhf" | "armel" => Some(Self::Arm),
+            "x86" | "386" | "i386" | "i686" | "ia32" | "32bit" | "amd32" => Some(Self::X86),
+            "arm" | "armv7" | "armv7l" | "armv7hl" | "armhf" | "armel" | "arm32" => Some(Self::Arm),
             "riscv64" | "riscv64gc" => Some(Self::Riscv64),
             "ppc64le" | "powerpc64le" | "ppc64el" | "ppc64" => Some(Self::Ppc64le),
             "s390x" => Some(Self::S390x),

@@ -1709,6 +1709,8 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
                     | "cargo-binstall"
                     | "install.sh"
                     | "install.ps1"
+                    | "docker"
+                    | "oci"
             )
         {
             return Err(
@@ -4216,10 +4218,19 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
         format!("{}.yml", meta.app_id)
     } else if matches!(package.format.as_str(), "docker" | "oci") {
         let meta = package.docker.as_ref().ok_or("docker requires metadata")?;
+        let target_suffix = package.target.as_ref().map_or_else(String::new, |target| {
+            format!("-{}-{}", target.os, plan.display_arch(&target.arch))
+        });
         if meta.mode.as_deref() == Some("dockerfile") {
-            format!("{}-{}.Dockerfile", plan.project.name, plan.project.version)
+            format!(
+                "{}-{}{target_suffix}.Dockerfile",
+                plan.project.name, plan.project.version
+            )
         } else {
-            format!("{}-{}.oci.tar", plan.project.name, plan.project.version)
+            format!(
+                "{}-{}{target_suffix}.oci.tar",
+                plan.project.name, plan.project.version
+            )
         }
     } else if package.format == "ports" {
         format!("{}-{}-port.tar.gz", plan.project.name, plan.project.version)
@@ -5290,6 +5301,7 @@ fn package_with_outputs_inner(
                 plan,
                 package.docker.as_ref().ok_or("docker requires metadata")?,
                 &paths,
+                package.target.as_ref(),
             )?;
         } else if package.format == "ports" {
             ports::write(

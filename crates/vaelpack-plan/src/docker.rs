@@ -1,7 +1,7 @@
 //! Docker & OCI image packaging: pure-Rust OCI Image Layout v1.1 tarball, `Dockerfile`, and `docker buildx`.
 
-use crate::{Error, Plan};
-use flate2::{Compression, write::GzEncoder};
+use crate::{Error, Plan, Target};
+use flate2::{Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -48,6 +48,9 @@ pub struct DockerMetadata {
     /// Target image CPU architecture (`"amd64"` default; `"x86_64"`/`"aarch64"` normalized).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+    /// Target image CPU variant (e.g. `"v7"` for 32-bit ARM); inferred for `arm32`/`armv7` arches when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
     /// `"oci"` (default, pure-Rust OCI Image Layout v1.1 tarball), `"dockerfile"`, or `"buildx"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
@@ -56,13 +59,57 @@ pub struct DockerMetadata {
     pub docker_binary: Option<String>,
 }
 
+fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn reject_control(field: &str, value: &str) -> Result<(), Error> {
+    if has_control(value) {
+        return Err(format!("docker {field} must not contain control characters").into());
+    }
+    Ok(())
+}
+
 /// Validates Docker / OCI metadata.
 ///
 /// # Errors
-/// Returns an error if `image` is empty or `mode` is unsupported.
+/// Returns an error if `image` is empty, contains control characters, or `mode` is unsupported.
 pub fn validate(meta: &DockerMetadata) -> Result<(), Error> {
     if meta.image.trim().is_empty() || meta.image.chars().any(char::is_whitespace) {
         return Err("docker requires a non-empty image reference without whitespace".into());
+    }
+    reject_control("image", &meta.image)?;
+    for tag in &meta.tags {
+        reject_control("tags", tag)?;
+    }
+    if let Some(value) = &meta.base_image {
+        reject_control("base_image", value)?;
+    }
+    if let Some(value) = &meta.workdir {
+        reject_control("workdir", value)?;
+    }
+    if let Some(value) = &meta.os {
+        reject_control("os", value)?;
+    }
+    if let Some(value) = &meta.arch {
+        reject_control("arch", value)?;
+    }
+    if let Some(value) = &meta.variant {
+        reject_control("variant", value)?;
+    }
+    for value in &meta.entrypoint {
+        reject_control("entrypoint", value)?;
+    }
+    for value in &meta.cmd {
+        reject_control("cmd", value)?;
+    }
+    for (key, value) in &meta.env {
+        reject_control("env key", key)?;
+        reject_control("env value", value)?;
+    }
+    for (key, value) in &meta.labels {
+        reject_control("label key", key)?;
+        reject_control("label value", value)?;
     }
     if let Some(mode) = &meta.mode
         && !matches!(mode.as_str(), "oci" | "dockerfile" | "buildx")
@@ -83,6 +130,7 @@ pub fn write(
     plan: &Plan,
     meta: &DockerMetadata,
     artifacts: &[PathBuf],
+    target: Option<&Target>,
 ) -> Result<(), Error> {
     validate(meta)?;
     let mode = meta.mode.as_deref().unwrap_or("oci");
@@ -94,7 +142,7 @@ pub fn write(
             Ok(())
         }
         "buildx" => run_buildx(dest, plan, meta, artifacts),
-        "oci" => write_oci_layout_tar(dest, plan, meta, artifacts),
+        "oci" => write_oci_layout_tar(dest, plan, meta, artifacts, target),
         _ => unreachable!(),
     }
 }
@@ -192,6 +240,72 @@ fn run_buildx(
     Ok(())
 }
 
+/// Maps a raw architecture to the OCI Image Spec architecture and optional variant.
+fn normalize_oci_platform(raw: &str) -> (String, Option<&'static str>) {
+    let lowered = raw.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "amd64" | "x86_64" | "x64" => ("amd64".into(), None),
+        "arm64" | "aarch64" => ("arm64".into(), None),
+        "amd32" | "386" | "x86" | "i386" | "i686" | "ia32" => ("386".into(), None),
+        "arm32" | "armv7" | "armv7l" | "armv7hl" | "armhf" | "arm" => ("arm".into(), Some("v7")),
+        "riscv64" => ("riscv64".into(), None),
+        "ppc64le" | "ppc64el" | "powerpc64le" => ("ppc64le".into(), None),
+        "s390x" => ("s390x".into(), None),
+        _ => (raw.trim().to_owned(), None),
+    }
+}
+
+fn resolve_platform(
+    meta: &DockerMetadata,
+    target: Option<&Target>,
+) -> (String, String, Option<String>) {
+    let os = meta
+        .os
+        .clone()
+        .or_else(|| target.map(|t| t.os.clone()))
+        .unwrap_or_else(|| "linux".to_owned());
+    let raw_arch = meta
+        .arch
+        .as_deref()
+        .or_else(|| target.map(|t| t.arch.as_str()))
+        .unwrap_or("amd64");
+    let (arch, inferred_variant) = normalize_oci_platform(raw_arch);
+    let variant = meta
+        .variant
+        .clone()
+        .or_else(|| inferred_variant.map(std::borrow::ToOwned::to_owned));
+    (os, arch, variant)
+}
+
+fn source_date_epoch() -> Option<u64> {
+    std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+}
+
+/// Formats epoch seconds as RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+fn rfc3339_utc(epoch_secs: u64) -> String {
+    let days = i64::try_from(epoch_secs / 86_400).unwrap_or(i64::MAX);
+    let secs_of_day = epoch_secs % 86_400;
+    // Civil-from-days algorithm (Howard Hinnant), days since 1970-01-01.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let (hour, minute, second) = (
+        secs_of_day / 3600,
+        (secs_of_day % 3600) / 60,
+        secs_of_day % 60,
+    );
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
 /// Builds a spec-compliant OCI Image Layout v1.1 tar archive with zero external daemon.
 #[allow(clippy::too_many_lines)]
 fn write_oci_layout_tar(
@@ -199,7 +313,9 @@ fn write_oci_layout_tar(
     plan: &Plan,
     meta: &DockerMetadata,
     artifacts: &[PathBuf],
+    target: Option<&Target>,
 ) -> Result<(), Error> {
+    let mtime = source_date_epoch().unwrap_or(0);
     // 1. Build uncompressed layer tar containing usr/local/bin/<artifact>.
     let mut raw_layer = Vec::new();
     let mut primary_bin = None;
@@ -218,9 +334,10 @@ fn write_oci_layout_tar(
             let mut header = tar::Header::new_gnu();
             header.set_size(bytes.len() as u64);
             header.set_mode(0o755);
-            header.set_mtime(0);
+            header.set_mtime(mtime);
             header.set_uid(0);
             header.set_gid(0);
+            username_header(&mut header);
             header.set_cksum();
             layer_tar
                 .append_data(
@@ -239,7 +356,9 @@ fn write_oci_layout_tar(
     // 2. Gzip compress layer tar.
     let mut gz_layer = Vec::new();
     {
-        let mut encoder = GzEncoder::new(&mut gz_layer, Compression::default());
+        let mut encoder = GzBuilder::new()
+            .mtime(u32::try_from(mtime).unwrap_or(u32::MAX))
+            .write(&mut gz_layer, Compression::default());
         encoder
             .write_all(&raw_layer)
             .map_err(|e| Error::Invalid(format!("cannot gzip oci layer: {e}")))?;
@@ -250,8 +369,7 @@ fn write_oci_layout_tar(
     let layer_digest = sha256_hex(&gz_layer);
 
     // 3. Build OCI Image Config JSON.
-    let os = meta.os.as_deref().unwrap_or("linux");
-    let arch = normalize_oci_arch(meta.arch.as_deref().unwrap_or("amd64"));
+    let (os, arch, variant) = resolve_platform(meta, target);
     let entrypoint: Vec<String> = if !meta.entrypoint.is_empty() {
         meta.entrypoint.clone()
     } else if let Some(bin) = primary_bin {
@@ -290,6 +408,12 @@ fn write_oci_layout_tar(
             "empty_layer": false
         }]
     });
+    if let Some(variant) = &variant {
+        cfg_obj["variant"] = serde_json::Value::String(variant.clone());
+    }
+    if let Some(created_epoch) = source_date_epoch() {
+        cfg_obj["created"] = serde_json::Value::String(rfc3339_utc(created_epoch));
+    }
     if let Some(wd) = &meta.workdir {
         cfg_obj["config"]["WorkingDir"] = serde_json::Value::String(wd.clone());
     }
@@ -322,11 +446,15 @@ fn write_oci_layout_tar(
     let manifests: Vec<serde_json::Value> = tags
         .iter()
         .map(|tag| {
+            let mut platform = serde_json::json!({ "architecture": arch, "os": os });
+            if let Some(variant) = &variant {
+                platform["variant"] = serde_json::Value::String(variant.clone());
+            }
             serde_json::json!({
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
                 "digest": format!("sha256:{manifest_digest}"),
                 "size": manifest_bytes.len(),
-                "platform": { "architecture": arch, "os": os },
+                "platform": platform,
                 "annotations": {
                     "org.opencontainers.image.ref.name": format!("{}:{tag}", meta.image)
                 }
@@ -346,22 +474,27 @@ fn write_oci_layout_tar(
         Error::Invalid(format!("cannot create oci archive {}: {e}", dest.display()))
     })?;
     let mut oci_tar = tar::Builder::new(out_file);
-    append_tar_bytes(&mut oci_tar, "oci-layout", layout_bytes)?;
-    append_tar_bytes(&mut oci_tar, "index.json", &index_bytes)?;
+    append_tar_bytes(&mut oci_tar, "oci-layout", layout_bytes, mtime)?;
+    append_tar_bytes(&mut oci_tar, "index.json", &index_bytes, mtime)?;
+    append_tar_dir(&mut oci_tar, "blobs/", mtime)?;
+    append_tar_dir(&mut oci_tar, "blobs/sha256/", mtime)?;
     append_tar_bytes(
         &mut oci_tar,
         &format!("blobs/sha256/{config_digest}"),
         &config_bytes,
+        mtime,
     )?;
     append_tar_bytes(
         &mut oci_tar,
         &format!("blobs/sha256/{manifest_digest}"),
         &manifest_bytes,
+        mtime,
     )?;
     append_tar_bytes(
         &mut oci_tar,
         &format!("blobs/sha256/{layer_digest}"),
         &gz_layer,
+        mtime,
     )?;
     oci_tar
         .finish()
@@ -373,11 +506,12 @@ fn append_tar_bytes(
     builder: &mut tar::Builder<File>,
     path: &str,
     data: &[u8],
+    mtime: u64,
 ) -> Result<(), Error> {
     let mut header = tar::Header::new_gnu();
     header.set_size(data.len() as u64);
     header.set_mode(0o644);
-    header.set_mtime(0);
+    header.set_mtime(mtime);
     header.set_uid(0);
     header.set_gid(0);
     header.set_cksum();
@@ -395,12 +529,39 @@ fn effective_tags(plan: &Plan, meta: &DockerMetadata) -> Vec<String> {
     }
 }
 
-fn normalize_oci_arch(raw: &str) -> &str {
-    match raw {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        other => other,
-    }
+/// Current process uid/gid for outer OCI tar entries so non-root tools
+/// (e.g. `skopeo inspect oci-archive:...`) can untar without `chown` to root.
+#[cfg(unix)]
+fn current_ids() -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(".").map_or((0, 0), |m| (m.uid(), m.gid()))
+}
+
+#[cfg(not(unix))]
+fn current_ids() -> (u32, u32) {
+    (0, 0)
+}
+
+fn append_tar_dir(builder: &mut tar::Builder<File>, path: &str, mtime: u64) -> Result<(), Error> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_mtime(mtime);
+    let (uid, gid) = current_ids();
+    header.set_uid(u64::from(uid));
+    header.set_gid(u64::from(gid));
+    username_header(&mut header);
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, path, std::io::empty())
+        .map_err(|e| Error::Invalid(format!("cannot write oci entry {path}: {e}")))?;
+    Ok(())
+}
+
+fn username_header(header: &mut tar::Header) {
+    let _ = header.set_username("root");
+    let _ = header.set_groupname("root");
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -437,10 +598,11 @@ mod tests {
             expose: vec![8080],
             os: Some("linux".into()),
             arch: Some("x86_64".into()),
+            variant: None,
             mode: Some("oci".into()),
             docker_binary: None,
         };
-        write(&out, &plan, &meta, &[bin]).unwrap();
+        write(&out, &plan, &meta, &[bin], None).unwrap();
         let mut archive = tar::Archive::new(File::open(&out).unwrap());
         let entries: Vec<String> = archive
             .entries()
@@ -452,9 +614,82 @@ mod tests {
         assert_eq!(
             entries
                 .iter()
-                .filter(|e| e.starts_with("blobs/sha256/"))
+                .filter(|e| e.starts_with("blobs/sha256/") && !e.ends_with('/'))
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn maps_oci_arch_and_variant() {
+        for (raw, arch, variant) in [
+            ("amd64", "amd64", None),
+            ("x86_64", "amd64", None),
+            ("x64", "amd64", None),
+            ("arm64", "arm64", None),
+            ("aarch64", "arm64", None),
+            ("amd32", "386", None),
+            ("386", "386", None),
+            ("x86", "386", None),
+            ("i386", "386", None),
+            ("i686", "386", None),
+            ("ia32", "386", None),
+            ("arm32", "arm", Some("v7")),
+            ("armv7", "arm", Some("v7")),
+            ("armv7l", "arm", Some("v7")),
+            ("armv7hl", "arm", Some("v7")),
+            ("armhf", "arm", Some("v7")),
+            ("arm", "arm", Some("v7")),
+        ] {
+            assert_eq!(
+                normalize_oci_platform(raw),
+                (arch.to_owned(), variant),
+                "raw={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_control_chars_in_dockerfile_fields() {
+        let base = DockerMetadata {
+            image: "example/app".into(),
+            tags: vec![],
+            base_image: Some("scratch".into()),
+            entrypoint: vec![],
+            cmd: vec![],
+            workdir: None,
+            env: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            expose: vec![],
+            os: None,
+            arch: None,
+            variant: None,
+            mode: None,
+            docker_binary: None,
+        };
+        assert!(validate(&base).is_ok());
+        for mutate in [
+            Box::new(|m: &mut DockerMetadata| m.base_image = Some("scratch\nRUN evil".into()))
+                as Box<dyn Fn(&mut DockerMetadata)>,
+            Box::new(|m: &mut DockerMetadata| m.workdir = Some("/app\r\nRUN evil".into())),
+            Box::new(|m: &mut DockerMetadata| {
+                m.env.insert("K".into(), "v\nRUN evil".into());
+            }),
+            Box::new(|m: &mut DockerMetadata| {
+                m.labels.insert("k\n".into(), "v".into());
+            }),
+            Box::new(|m: &mut DockerMetadata| m.entrypoint = vec!["a\0b".into()]),
+            Box::new(|m: &mut DockerMetadata| m.tags = vec!["t\n".into()]),
+        ] {
+            let mut meta = base.clone();
+            mutate(&mut meta);
+            assert!(validate(&meta).is_err(), "expected rejection: {meta:?}");
+        }
+    }
+
+    #[test]
+    fn formats_rfc3339_from_epoch() {
+        assert_eq!(rfc3339_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_utc(1_700_000_000), "2023-11-14T22:13:20Z");
     }
 }

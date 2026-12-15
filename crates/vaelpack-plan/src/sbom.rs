@@ -2,6 +2,7 @@
 
 use crate::Error;
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
@@ -188,6 +189,58 @@ fn build_spdx(
     doc
 }
 
+/// RFC 4122 DNS namespace UUID bytes.
+const DNS_NAMESPACE: [u8; 16] = [
+    0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8,
+];
+
+fn uuid_v5(
+    project_name: &str,
+    version: &str,
+    files: &[(String, String, usize)],
+    deps: &[(String, String)],
+) -> String {
+    let mut sorted_files: Vec<_> = files.iter().collect();
+    sorted_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut sorted_deps: Vec<_> = deps.iter().collect();
+    sorted_deps.sort();
+    sorted_deps.dedup();
+    let mut name = format!("{project_name}\n{version}");
+    for (file_name, digest, _size) in &sorted_files {
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("\n{file_name}:{digest}"));
+    }
+    for (dep_name, dep_version) in &sorted_deps {
+        let _ = std::fmt::Write::write_fmt(&mut name, format_args!("\n{dep_name}@{dep_version}"));
+    }
+    let mut hasher = Sha1::new();
+    hasher.update(DNS_NAMESPACE);
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
 fn build_cyclonedx(
     project_name: &str,
     version: &str,
@@ -215,6 +268,7 @@ fn build_cyclonedx(
     serde_json::json!({
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
+        "serialNumber": format!("urn:uuid:{}", uuid_v5(project_name, version, files, deps)),
         "version": 1,
         "metadata": {
             "tools": [{
@@ -293,5 +347,28 @@ mod tests {
         assert_eq!(cdx["bomFormat"], "CycloneDX");
         assert_eq!(cdx["specVersion"], "1.5");
         assert_eq!(cdx["components"][0]["name"], "demo-1.0.0.tar.gz");
+        let serial = cdx["serialNumber"].as_str().unwrap();
+        assert!(serial.starts_with("urn:uuid:"), "{serial}");
+        assert_eq!(serial.len(), "urn:uuid:".len() + 36);
+        let uuid = &serial["urn:uuid:".len()..];
+        assert_eq!(uuid.chars().nth(14), Some('5'));
+        assert!("89ab".contains(uuid.chars().nth(19).unwrap()));
+    }
+
+    #[test]
+    fn cyclonedx_serial_number_is_deterministic_uuidv5() {
+        let files = vec![("a.tar.gz".to_owned(), "abc".to_owned(), 3usize)];
+        let deps = vec![("serde".to_owned(), "1.0.0".to_owned())];
+        let first = uuid_v5("demo", "1.0.0", &files, &deps);
+        let second = uuid_v5("demo", "1.0.0", &files, &deps);
+        assert_eq!(first, second);
+        assert_eq!(first, "4f186253-2a0b-5a2a-a240-6eff91f565d4");
+        assert_eq!(first.len(), 36);
+        assert_eq!(first.chars().nth(14), Some('5'));
+        assert!("89ab".contains(first.chars().nth(19).unwrap()));
+        let a = build_cyclonedx("demo", "1.0.0", "Vaelpack", &files, &deps);
+        let b = build_cyclonedx("demo", "1.0.0", "Vaelpack", &files, &deps);
+        assert_eq!(a["serialNumber"], b["serialNumber"]);
+        assert!(a["serialNumber"].as_str().unwrap().starts_with("urn:uuid:"));
     }
 }

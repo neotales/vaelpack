@@ -387,6 +387,8 @@ export interface DockerMetadata {
   expose?: number[];
   os?: string;
   arch?: string;
+  /** CPU variant (e.g. "v7" for 32-bit ARM); inferred for arm32/armv7 arches when unset. */
+  variant?: string;
   /** "oci" emits pure-Rust OCI Image Layout v1.1 (default); "dockerfile" writes Dockerfile; "buildx" invokes docker buildx. */
   mode?: "oci" | "dockerfile" | "buildx";
   dockerBinary?: string;
