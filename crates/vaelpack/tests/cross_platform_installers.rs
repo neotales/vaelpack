@@ -620,13 +620,9 @@ fn ps_local(root: &Path, interpreter: &str) {
 #[cfg(windows)]
 fn ps_local_rejects_junction(root: &Path, interpreter: &str, xdg: &Path) {
     let link = root.join("ps-junction");
-    fs::write(
-        root.join("junction.ps1"),
-        "param($Link, $Target)\n$ErrorActionPreference = 'Stop'\nNew-Item -ItemType Junction -Path $Link -Value $Target",
-    )
-    .unwrap();
     expect_ok(
-        ps(root, interpreter, "junction.ps1")
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
             .arg(&link)
             .arg(xdg)
             .output()
