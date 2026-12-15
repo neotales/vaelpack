@@ -1118,6 +1118,79 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
 }
 
 #[cfg(windows)]
+fn windows_git_bash_rejects_oversized_zip(root: &Path, git_bash: &Path) {
+    use std::io::Write as _;
+    let release = root.join("v1.2.3");
+    fs::create_dir(&release).unwrap();
+    let archive_name = "my-app-1.2.3-windows-amd64.zip";
+    let archive = release.join(archive_name);
+    {
+        let file = fs::File::create(&archive).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .unix_permissions(0o755);
+        writer.start_file("my-app.exe", options).unwrap();
+        let zeros = vec![0u8; 1024 * 1024];
+        for _ in 0..130 {
+            writer.write_all(&zeros).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let digest = vaelpack_checksum::hash("sha256", &archive).unwrap();
+    fs::write(
+        release.join("SHA256SUMS.txt"),
+        format!("{digest}  {archive_name}\n"),
+    )
+    .unwrap();
+    let shim = root.join("bomb-shim");
+    fs::create_dir(&shim).unwrap();
+    fs::write(
+        shim.join("curl"),
+        r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" = -q ]] || exit 10
+proto= redir= out= url=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --proto) proto=$2; shift ;;
+        --proto-redir) redir=$2; shift ;;
+        --output) out=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+[[ "$proto" = '=https' && "$redir" = '=https' ]] || exit 12
+cp -- "$MOCK/${url#https://example.org/download/}" "$out"
+printf 200
+"#,
+    )
+    .unwrap();
+    let bash_env = root.join("bomb-env.sh");
+    fs::write(
+        &bash_env,
+        "MOCK=$(cygpath -u -- \"$MOCK\"); export MOCK; \
+         export PATH=\"$(cygpath -u -- \"$SHIM_DIR\"):$PATH\"\n",
+    )
+    .unwrap();
+    let dest = root.join("bomb-dest");
+    let mut command = Command::new(git_bash);
+    command.arg(root.join(REMOTE_SH));
+    clean_env(&mut command, root);
+    let output = command
+        .args(["--version", "v1.2.3", "--os", "windows", "--install-dir"])
+        .arg(&dest)
+        .env("HOME", root.join("home"))
+        .env("BASH_ENV", &bash_env)
+        .env("SHIM_DIR", &shim)
+        .env("MOCK", root)
+        .output()
+        .unwrap();
+    expect_error(&output, "executable exceeds size limit");
+    assert!(!dest.exists());
+}
+
+#[cfg(windows)]
 #[test]
 fn windows_git_bash_local_and_release_installers() {
     let root = fixture();
@@ -1170,6 +1243,7 @@ fn windows_git_bash_local_and_release_installers() {
     );
 
     windows_git_bash_https_redirect(root, &bash_exe);
+    windows_git_bash_rejects_oversized_zip(root, &bash_exe);
     assert!(!root.join("executed").exists());
 }
 
@@ -1666,6 +1740,49 @@ esac
             assert!(!root.join("escape").exists());
             assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
         }
+        assert!(!root.join("executed").exists());
+    }
+
+    #[test]
+    fn bash_release_rejects_oversized_compressed_payload() {
+        use std::io::Read as _;
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        let archive = release.join(ARCHIVE);
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(gzip);
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            header.set_size(130 * 1024 * 1024);
+            builder
+                .append_data(
+                    &mut header,
+                    "my-app",
+                    std::io::repeat(0u8).take(130 * 1024 * 1024),
+                )
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        manifest(&release, &[ARCHIVE]);
+        let dest = root.join("bomb-dest");
+        let staged = root.join("bomb-temp");
+        fs::create_dir(&staged).unwrap();
+        expect_error(
+            &remote(root)
+                .args(["--version", "v1.2.3", "--install-dir"])
+                .arg(&dest)
+                .env("TMPDIR", &staged)
+                .output()
+                .unwrap(),
+            "executable exceeds size limit",
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
         assert!(!root.join("executed").exists());
     }
 

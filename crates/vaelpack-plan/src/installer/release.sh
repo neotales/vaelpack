@@ -31,7 +31,7 @@ new_stage() {
     set +o posix
     case "$(uname -s)" in
         MINGW*|MSYS*|CYGWIN*) ;;
-        *) ulimit -f 262144 ;;
+        *) ulimit -f 524352 ;;
     esac
 }
 
@@ -124,8 +124,17 @@ extract_payload() (
     local member
     member=$(select_member) || exit 1
     # Stream only the chosen regular file, never extract archive-controlled paths.
-    "$tool" -xOPf archive -- "$member" > payload || die 'cannot extract executable'
-    [[ -s payload ]] || die 'empty archive executable'
+    # Cap decompressed output portably (head/wc work on Linux, macOS, and
+    # Windows Git Bash, unlike ulimit -f): check size BEFORE pipe_status,
+    # because head closing the pipe early makes tar exit via SIGPIPE.
+    local pipe_status=0
+    "$tool" -xOPf archive -- "$member" | head -c 134217729 > payload || pipe_status=$?
+    if [[ $(wc -c < payload) -gt 134217728 ]]; then
+        rm -f -- payload
+        die 'executable exceeds size limit'
+    fi
+    [[ "$pipe_status" = 0 ]] || { rm -f -- payload; die 'cannot extract executable'; }
+    [[ -s payload ]] || { rm -f -- payload; die 'empty archive executable'; }
 )
 
 extract_verified_payload() {

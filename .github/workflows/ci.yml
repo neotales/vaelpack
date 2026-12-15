@@ -167,6 +167,9 @@ jobs:
       PKG_INPUT: ${{ inputs.package }}
       TEST_FILTER: ${{ inputs.test_filter }}
       LOG_LEVEL: ${{ inputs.log_level }}
+      # Nested container runtime is unsupported on the self-hosted linux-amd64
+      # runner (see atlas/infra/build-runner.md), so default push/PR runs leave
+      # VPACK_REQUIRE_DOCKER_BUILDX unset; only an explicit dispatch enables it.
       VPACK_REQUIRE_DOCKER_BUILDX: ${{ inputs.require_docker_buildx && '1' || '' }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -217,5 +220,10 @@ jobs:
           else
             cargo test --workspace --locked
           fi
+      - name: Run required Docker buildx cross-architecture interop
+        if: ${{ inputs.require_docker_buildx }}
+        env:
+          VPACK_REQUIRE_DOCKER_BUILDX: "1"
+        run: cargo test -p vaelpack --locked --test formats_interop docker_buildx_scratch_image_platform_interop
       - name: Test no-default-features QuickJS hook gate
         run: cargo test -p vaelpack --no-default-features --locked --test release hook_requires_quickjs_feature
