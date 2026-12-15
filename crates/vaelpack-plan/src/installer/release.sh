@@ -13,6 +13,13 @@ validate_base() {
     case "$1/" in */./*|*/../*) die 'invalid HTTPS base path' ;; esac
 }
 
+latest_url() {
+    case "$base" in
+        */releases/download) printf '%s/latest/download/%s\n' "${base%/download}" "$LatestFile" ;;
+        *) printf '%s/%s\n' "$base" "$LatestFile" ;;
+    esac
+}
+
 download() {
     local code
     code=$(curl -q --globoff --proto '=https' --proto-redir '=https' \
@@ -326,7 +333,7 @@ fi
 if [[ "$check" = 1 ]]; then
     resolve_archive
     if [[ "$version" = latest ]]; then
-        printf 'Version lookup: %s/%s (offline; latest unresolved)\n' "$base" "$LatestFile"
+        printf 'Version lookup: %s (offline; latest unresolved)\n' "$(latest_url)"
     fi
     printf 'Target: %s\nArchive: %s/v%s/%s\nDestination: %s\n' "$target" "$base" "$version" "$archive_name" "$dest"
     exit 0
@@ -334,7 +341,7 @@ fi
 check_destination
 new_stage
 if [[ "$version" = latest ]]; then
-    download "$base/$LatestFile" "$download_stage/latest" 1024
+    download "$(latest_url)" "$download_stage/latest" 1024
     version=
     {
         IFS= read -r version || [[ -n "$version" ]] || die 'empty latest version'

@@ -9,6 +9,14 @@ function Get-ReleaseVersion([string]$Value) {
     $Value
 }
 
+function Get-LatestUrl {
+    if ($BaseUrl.EndsWith('/releases/download', [StringComparison]::Ordinal)) {
+        $BaseUrl.Substring(0, $BaseUrl.Length - 9) + "/latest/download/$LatestFile"
+    } else {
+        "$BaseUrl/$LatestFile"
+    }
+}
+
 function Get-ArchiveName([string]$ResolvedVersion) {
     $Name = $ArchiveTemplate.Replace('{name}', $ReleaseName).Replace('{version}', $ResolvedVersion).
         Replace('{os}', $Os).Replace('{arch}', $Arch).Replace('{libc}', $Libc).
@@ -277,7 +285,7 @@ if ($Os -eq 'windows') {
 }
 $Destination = Get-Destination $ArchiveBin
 if ($Check) {
-    if ($Version -ceq 'latest') { Write-Output "Version lookup: $BaseUrl/$LatestFile (offline; latest unresolved)" }
+    if ($Version -ceq 'latest') { Write-Output "Version lookup: $(Get-LatestUrl) (offline; latest unresolved)" }
     Write-Output "Target: $Target"
     Write-Output "Archive: $BaseUrl/v$Version/$(Get-ArchiveName $Version)"
     Write-Output "Destination: $Destination"
@@ -288,7 +296,7 @@ $Stage = New-InstallerStage
 try {
     if ($Version -ceq 'latest') {
         $Pointer = [IO.Path]::Combine($Stage, 'latest')
-        Save-Https "$BaseUrl/$LatestFile" $Pointer 1024
+        Save-Https "$(Get-LatestUrl)" $Pointer 1024
         $Version = Get-ReleaseVersion ([IO.File]::ReadAllText($Pointer) -creplace '\r?\n\z','')
         if ($Version -ceq 'latest') { throw 'Invalid latest version' }
     }

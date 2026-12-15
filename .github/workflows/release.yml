@@ -137,14 +137,14 @@ jobs:
           artifacts = []
           [package.remote_installer]
           base_url = 'https://github.com/neotales/vaelpack/releases/download'
-          version = '${VER}'
+          version = 'latest'
           targets = ['linux-amd64-glibc']
           [[package]]
           format = 'remote-ps1'
           artifacts = []
           [package.remote_installer]
           base_url = 'https://github.com/neotales/vaelpack/releases/download'
-          version = '${VER}'
+          version = 'latest'
           targets = ['linux-amd64-glibc']
           EOF
           target/release/vpack package --config release-assets-config.toml
@@ -153,6 +153,7 @@ jobs:
           cp "dist/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" release/
           cp "dist/vpack-${VER}-install.sh" release/install.sh
           cp "dist/vpack-${VER}-install.ps1" release/install.ps1
+          printf 'v%s\n' "$VER" > release/latest.txt
           chmod +x release/install.sh
           target/release/vpack sbom \
             --name vaelpack \
@@ -165,7 +166,8 @@ jobs:
             --file "release/vpack-${VER}-linux-amd64-glibc.tar.gz" \
             --file "release/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" \
             --file release/install.sh \
-            --file release/install.ps1
+            --file release/install.ps1 \
+            --file release/latest.txt
           jq -e '.bomFormat == "CycloneDX" and (.specVersion | length > 0) and (.serialNumber | startswith("urn:uuid:"))' "release/vaelpack-${VER}.cdx.json" >/dev/null
           (
             cd release
@@ -174,6 +176,7 @@ jobs:
               "vpack-notify-${VER}-linux-amd64-glibc.tar.gz" \
               "install.sh" \
               "install.ps1" \
+              "latest.txt" \
               "vaelpack-${VER}.cdx.json" \
               "vaelpack-${VER}.spdx.json" \
               | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
@@ -242,6 +245,7 @@ jobs:
             release/vpack-notify-*.tar.gz
             release/install.sh
             release/install.ps1
+            release/latest.txt
       - name: Attest CycloneDX SBOM for release archives and installers
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -250,6 +254,7 @@ jobs:
             release/vpack-notify-*.tar.gz
             release/install.sh
             release/install.ps1
+            release/latest.txt
           sbom-path: release/vaelpack-${{ needs.build.outputs.version }}.cdx.json
       - name: Create draft GitHub release or refresh an existing draft
         env:
@@ -290,9 +295,71 @@ jobs:
           gh attestation verify "verify/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" --repo "$GH_REPO"
           gh attestation verify "verify/install.sh" --repo "$GH_REPO"
           gh attestation verify "verify/install.ps1" --repo "$GH_REPO"
+          test "$(cat verify/latest.txt)" = "v${VER}"
+          gh attestation verify "verify/latest.txt" --repo "$GH_REPO"
           jq -e '.bomFormat == "CycloneDX" and (.specVersion | length > 0) and (.serialNumber | startswith("urn:uuid:"))' "verify/vaelpack-${VER}.cdx.json" >/dev/null
           bash verify/install.sh --self-test
-          bash verify/install.sh --check
+          bash verify/install.sh --check | grep -F 'Version lookup: https://github.com/neotales/vaelpack/releases/latest/download/latest.txt (offline; latest unresolved)'
+          SMOKE_TMP="$(mktemp -d)"
+          SMOKE_BIN="$SMOKE_TMP/bin"
+          SERVER_PID=""
+          cleanup_latest_smoke() {
+            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+            rm -rf "$SMOKE_TMP"
+          }
+          trap cleanup_latest_smoke EXIT
+          cat > "$SMOKE_TMP/server.py" <<'PY'
+          import ssl, sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from urllib.parse import urlparse
+          verify_dir, cert, key, ready, ver = sys.argv[1:6]
+          class Handler(BaseHTTPRequestHandler):
+              def do_GET(self):
+                  path = urlparse(self.path).path
+                  if path.endswith("/releases/latest/download/latest.txt"):
+                      self.send_response(302)
+                      self.send_header("Location", f"/neotales/vaelpack/releases/download/v{ver}/latest.txt")
+                      self.send_header("Content-Length", "0")
+                      self.end_headers()
+                      return
+                  if path.startswith(f"/neotales/vaelpack/releases/download/v{ver}/"):
+                      file = Path(verify_dir) / Path(path).name
+                      if file.is_file():
+                          data = file.read_bytes()
+                          self.send_response(200)
+                          self.send_header("Content-Length", str(len(data)))
+                          self.end_headers()
+                          self.wfile.write(data)
+                          return
+                  self.send_response(404)
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+              def log_message(self, format, *args):
+                  pass
+          server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+          ctx.load_cert_chain(cert, key)
+          server.socket = ctx.wrap_socket(server.socket, server_side=True)
+          Path(ready).write_text(str(server.server_address[1]))
+          server.serve_forever()
+          PY
+          openssl req -x509 -newkey rsa:2048 -keyout "$SMOKE_TMP/key.pem" -out "$SMOKE_TMP/cert.pem" -days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
+          python3 "$SMOKE_TMP/server.py" "$PWD/verify" "$SMOKE_TMP/cert.pem" "$SMOKE_TMP/key.pem" "$SMOKE_TMP/port" "$VER" &
+          SERVER_PID=$!
+          for _ in {1..50}; do [ -s "$SMOKE_TMP/port" ] && break; sleep 0.1; done
+          PORT="$(cat "$SMOKE_TMP/port")"
+          mkdir -p "$SMOKE_TMP/shim" "$SMOKE_BIN"
+          REAL_CURL="$(command -v curl)"
+          cat > "$SMOKE_TMP/shim/curl" <<EOF
+          #!/usr/bin/env bash
+          exec "$REAL_CURL" --cacert "$SMOKE_TMP/cert.pem" "\$@"
+          EOF
+          chmod +x "$SMOKE_TMP/shim/curl"
+          PATH="$SMOKE_TMP/shim:$PATH" bash verify/install.sh --base-url "https://127.0.0.1:${PORT}/neotales/vaelpack/releases/download" --install-dir "$SMOKE_BIN"
+          test "$("$SMOKE_BIN/vpack" --version)" = "vpack ${VER}"
+          cleanup_latest_smoke
+          trap - EXIT
           rm -rf /tmp/vpack-verify-smoke
           mkdir -p /tmp/vpack-verify-smoke
           tar -xzf "verify/vpack-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-verify-smoke

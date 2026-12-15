@@ -745,6 +745,7 @@ fn ps_execution(interpreter: &str) {
     assert!(pinned.contains("https://example.org/raw"));
     assert!(pinned.contains("pinned-prefix"));
     ps_pinned_download_guards(root, interpreter);
+    ps_github_latest_install(root, interpreter);
     ps_release_zip_install(root, interpreter);
     ps_release_https_redirect(root, interpreter);
     #[cfg(target_os = "macos")]
@@ -804,6 +805,70 @@ fn ps_pinned_download_guards(root: &Path, interpreter: &str) {
     .unwrap();
     expect_error(&run().output().unwrap(), "SHA-256 mismatch");
     assert!(!dest.exists());
+}
+
+fn ps_github_latest_install(root: &Path, interpreter: &str) {
+    let base = "https://github.com/neotales/demo/releases/download";
+    let dest = root.join("ps-github-latest-dest");
+    let checked = expect_ok(
+        ps(root, interpreter, REMOTE_PS)
+            .args(["-Check", "-BaseUrl", base, "-Version", "latest"])
+            .arg("-InstallDir")
+            .arg(&dest)
+            .output()
+            .unwrap(),
+    );
+    assert!(checked.contains(
+        "Version lookup: https://github.com/neotales/demo/releases/latest/download/latest.txt (offline; latest unresolved)"
+    ));
+    assert!(!dest.exists());
+    let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
+    let mocked = release.replace(
+        "function Save-Https",
+        "function Save-Https([Uri]$Uri, [string]$Path, [long]$Limit) {\n    Assert-HttpsUri $Uri\n    [IO.File]::AppendAllText($env:REQUEST_LOG, $Uri.AbsoluteUri + \"`n\")\n    [IO.File]::Copy([IO.Path]::Combine($env:TEST_RELEASE, $Uri.Segments[-1]), $Path)\n}\nfunction Unused-HttpTransport",
+    );
+    assert_ne!(mocked, release);
+    fs::write(root.join("release-latest-offline.ps1"), &mocked).unwrap();
+    let assets = root.join("release-latest-assets");
+    fs::create_dir(&assets).unwrap();
+    let archive = "my-app-1.2.3-windows-amd64.zip";
+    fs::copy(root.join("dist").join(archive), assets.join(archive)).unwrap();
+    let digest = vaelpack_checksum::hash("sha256", &assets.join(archive)).unwrap();
+    fs::write(
+        assets.join("SHA256SUMS.txt"),
+        format!("{digest}  {archive}\n"),
+    )
+    .unwrap();
+    fs::write(assets.join("latest.txt"), "v1.2.3\n").unwrap();
+    let log = root.join("ps-latest-requests");
+    expect_ok(
+        ps(root, interpreter, "release-latest-offline.ps1")
+            .args([
+                "-Version",
+                "latest",
+                "-Os",
+                "windows",
+                "-Arch",
+                "amd64",
+                "-InstallDir",
+            ])
+            .arg(&dest)
+            .args(["-BaseUrl", base])
+            .env("TEST_RELEASE", &assets)
+            .env("REQUEST_LOG", &log)
+            .output()
+            .unwrap(),
+    );
+    assert_payload(&dest, "my-app.exe");
+    let requests = fs::read_to_string(&log).unwrap();
+    let expected = [
+        "https://github.com/neotales/demo/releases/latest/download/latest.txt",
+        "https://github.com/neotales/demo/releases/download/v1.2.3/SHA256SUMS.txt",
+        "https://github.com/neotales/demo/releases/download/v1.2.3/my-app-1.2.3-windows-amd64.zip",
+    ]
+    .join("\n")
+        + "\n";
+    assert_eq!(requests, expected);
 }
 
 fn ps_release_zip_install(root: &Path, interpreter: &str) {
@@ -1560,6 +1625,74 @@ printf 200
         let calls = fs::read_to_string(root.join("calls")).unwrap();
         assert_eq!(calls.matches("/latest.txt").count(), 1);
         assert_eq!(calls.matches(ARCHIVE).count(), 2);
+        assert!(!root.join("executed").exists());
+    }
+
+    #[test]
+    fn bash_github_latest_pointer_install() {
+        let root = fixture();
+        let root = root.path();
+        mock_tool(
+            root,
+            "curl",
+            r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" = -q ]] || exit 10
+proto= redir=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --proto) proto=$2; shift ;;
+        --proto-redir) redir=$2; shift ;;
+        --output) out=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+[[ "$proto" = '=https' && "$redir" = '=https' ]] || exit 12
+printf '%s\n' "$url" >> "$MOCK/calls"
+case "$url" in
+    https://github.com/neotales/demo/releases/latest/download/latest.txt) cp -- "$MOCK/latest.txt" "$out" ;;
+    https://github.com/neotales/demo/releases/download/v1.2.3/*) cp -- "$MOCK/v1.2.3/${url##*/}" "$out" ;;
+    *) exit 22 ;;
+esac
+printf 200
+"#,
+        );
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        fs::copy(root.join("dist").join(ARCHIVE), release.join(ARCHIVE)).unwrap();
+        manifest(&release, &[ARCHIVE]);
+        fs::write(root.join("latest.txt"), "v1.2.3\n").unwrap();
+        let base = "https://github.com/neotales/demo/releases/download";
+        let install = root.join("github-latest-xdg");
+        let checked = expect_ok(
+            remote(root)
+                .args(["--check", "--base-url", base, "--version", "latest"])
+                .env("XDG_BIN_HOME", &install)
+                .output()
+                .unwrap(),
+        );
+        assert!(checked.contains(
+            "Version lookup: https://github.com/neotales/demo/releases/latest/download/latest.txt (offline; latest unresolved)"
+        ));
+        assert!(!install.exists());
+        assert!(!root.join("calls").exists());
+        expect_ok(
+            remote(root)
+                .args(["--base-url", base, "--version", "latest"])
+                .env("XDG_BIN_HOME", &install)
+                .output()
+                .unwrap(),
+        );
+        assert_payload(&install, "my-app");
+        let expected = [
+            "https://github.com/neotales/demo/releases/latest/download/latest.txt",
+            "https://github.com/neotales/demo/releases/download/v1.2.3/SHA256SUMS.txt",
+            &format!("https://github.com/neotales/demo/releases/download/v1.2.3/{ARCHIVE}"),
+        ]
+        .join("\n")
+            + "\n";
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), expected);
         assert!(!root.join("executed").exists());
     }
 
