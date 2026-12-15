@@ -1,0 +1,244 @@
+/**
+ * Fail-closed GitHub Actions pin checker (Neotales CI/CD standard section 1).
+ *
+ * Usage: vjs eng/check-action-pins.vts [workflows-dir]
+ *
+ * Asserts, for every .yml/.yaml file under .github/workflows/:
+ * - every `uses:` ref is a local ./.github/actions/... path or pinned to a
+ *   40-character lowercase hex commit SHA,
+ * - top-level `permissions: {}` is declared,
+ * - every actions/checkout step sets `persist-credentials: false`,
+ * - publish jobs (name contains "publish" or block grants contents: write)
+ *   require `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`,
+ * - YAML anchors, aliases, explicit tags, and flow mappings are rejected
+ *   (outside `run:` block scalars; GitHub ${{ }} expressions are stripped).
+ *
+ * Lines are split on /\r\n|[\r\n]/ and indentation is matched with [ \t]
+ * (YAML s-white), never \s.
+ */
+
+import * as fsModule from 'vael:fs';
+import process from 'node:process';
+
+type DirEntryLike = { name: string; isFile?: boolean };
+
+const vaelFs = fsModule as unknown as {
+  readTextFileSync: (path: string) => string;
+  readDirSync?: (path: string) => Iterable<string | DirEntryLike>;
+  readdirSync?: (path: string) => Iterable<string | DirEntryLike>;
+};
+
+// vael:fs spells the directory read `readdirSync`; accept `readDirSync` too.
+const readDirSync = vaelFs.readDirSync ?? vaelFs.readdirSync;
+const readTextFileSync = vaelFs.readTextFileSync;
+
+const SHA40 = /^[0-9a-f]{40}$/;
+const GUARD_EVENT = "github.event_name == 'push'";
+const GUARD_TAG = "startsWith(github.ref, 'refs/tags/v')";
+
+function indentOf(line: string): number {
+  let n = 0;
+  while (n < line.length && (line[n] === ' ' || line[n] === '\t')) n++;
+  return n;
+}
+
+function stripExpressions(line: string): string {
+  return line.replace(/\$\{\{[^}]*\}\}/g, '');
+}
+
+function stripComment(line: string): string {
+  const idx = line.indexOf(' #');
+  return idx === -1 ? line : line.slice(0, idx);
+}
+
+function checkFile(rel: string, content: string, errors: string[]): number {
+  const lines = content.split(/\r\n|[\r\n]/);
+  let usesCount = 0;
+  let sawTopPermissions = false;
+
+  // Job tracking: job names sit at two-space indent under top-level `jobs:`.
+  type JobBlock = { name: string; start: number; end: number };
+  const jobs: JobBlock[] = [];
+  let inJobs = false;
+  let current: JobBlock | null = null;
+
+  const structural: { line: string; text: string; lineNo: number }[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // Skip run: block scalars and inline run commands (shell, not YAML).
+    const runBlock = /^([ \t]*)run:[ \t]*[|>][+-]?[ \t]*(#.*)?$/.exec(line);
+    if (runBlock) {
+      const parentIndent = runBlock[1].length;
+      i++;
+      while (i < lines.length) {
+        const next = lines[i];
+        if (next.trim() !== '' && indentOf(next) <= parentIndent) {
+          i--;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (/^[ \t]*run:[ \t]+\S/.test(line)) continue;
+
+    const clean = stripComment(stripExpressions(line));
+
+    // YAML anchors / aliases / explicit tags (s-white separated).
+    if (/(?:^|[ \t])&[A-Za-z_][A-Za-z0-9_-]*(?:[ \t]|$)/.test(clean)) {
+      errors.push(`${rel}:${i + 1}: YAML anchor rejected: ${trimmed}`);
+    }
+    if (/(?:^|[ \t])\*[A-Za-z_][A-Za-z0-9_-]*(?:[ \t]|$|,|\])/.test(clean)) {
+      errors.push(`${rel}:${i + 1}: YAML alias rejected: ${trimmed}`);
+    }
+    if (/(?:^|[ \t])!(?:!|<)[A-Za-z][A-Za-z0-9_-]*/.test(clean) || /(?:^|[ \t])!![A-Za-z]/.test(clean)) {
+      errors.push(`${rel}:${i + 1}: YAML explicit tag rejected: ${trimmed}`);
+    }
+    // Flow mappings: any remaining { after stripping ${{ }} and the one
+    // permitted empty mapping in `permissions: {}`.
+    const noPerm = clean.replace(/permissions:[ \t]*\{\}[ \t]*$/, '');
+    if (noPerm.includes('{') || noPerm.includes('}')) {
+      errors.push(`${rel}:${i + 1}: flow mapping rejected: ${trimmed}`);
+    }
+
+    if (/^permissions:[ \t]*\{\}[ \t]*$/.test(line)) {
+      sawTopPermissions = true;
+    } else if (/^permissions:/.test(line)) {
+      errors.push(`${rel}:${i + 1}: top-level permissions must be {}: ${trimmed}`);
+    }
+
+    structural.push({ line, text: clean, lineNo: i + 1 });
+
+    if (/^jobs:[ \t]*$/.test(line)) {
+      inJobs = true;
+      continue;
+    }
+    if (inJobs) {
+      const jobMatch = /^([ \t][ \t][A-Za-z0-9_-]+):[ \t]*$/.exec(line);
+      if (indentOf(line) === 0 && trimmed !== '') {
+        if (current) current.end = i;
+        current = null;
+        inJobs = false;
+      } else if (jobMatch) {
+        if (current) current.end = i;
+        current = { name: jobMatch[1].trim(), start: i, end: lines.length };
+        jobs.push(current);
+      }
+    }
+  }
+  if (current) current.end = lines.length;
+
+  if (!sawTopPermissions) {
+    errors.push(`${rel}: missing top-level permissions: {}`);
+  }
+
+  // uses: pinning + checkout persist-credentials.
+  for (let i = 0; i < structural.length; i++) {
+    const { line, text, lineNo } = structural[i];
+    const usesMatch = /^[ \t]*-?[ \t]*uses:[ \t]*([^ \t#]+)/.exec(text);
+    if (!usesMatch) continue;
+    usesCount++;
+    const ref = usesMatch[1];
+    const isLocal = ref.startsWith('./.github/actions/');
+    if (!isLocal) {
+      const at = ref.lastIndexOf('@');
+      const sha = at === -1 ? '' : ref.slice(at + 1);
+      const pathPart = at === -1 ? ref : ref.slice(0, at);
+      if (at === -1 || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.\/-]+$/.test(pathPart) || !SHA40.test(sha)) {
+        errors.push(
+          `${rel}:${lineNo}: uses must be pinned to a 40-char lowercase hex SHA (or local ./.github/actions/...): ${ref}`,
+        );
+      }
+    }
+    if (ref.startsWith('actions/checkout@')) {
+      const stepIndent = indentOf(line);
+      let found = false;
+      for (let j = i + 1; j < structural.length; j++) {
+        const ahead = structural[j].line;
+        if (ahead.trim() === '') continue;
+        if (indentOf(ahead) <= stepIndent && /^[ \t]*-?[ \t]*\S/.test(ahead)) break;
+        if (/^[ \t]+persist-credentials:[ \t]*false[ \t]*$/.test(ahead)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        errors.push(
+          `${rel}:${lineNo}: actions/checkout must set persist-credentials: false`,
+        );
+      }
+    }
+  }
+
+  // publish / contents:write jobs must carry the strict tag-push guard.
+  for (const job of jobs) {
+    const block = lines.slice(job.start, job.end).join('\n');
+    const isPublish = /publish/i.test(job.name);
+    const grantsWrite = /^[ \t]+contents:[ \t]*write[ \t]*$/m.test(block);
+    if (!isPublish && !grantsWrite) continue;
+    const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const guarded = new RegExp(
+      `${esc(GUARD_EVENT)}[ \\t]*&&[ \\t]*${esc(GUARD_TAG)}`,
+    ).test(block);
+    if (!guarded) {
+      errors.push(
+        `${rel}: job "${job.name}" must require: ${GUARD_EVENT} && ${GUARD_TAG}`,
+      );
+    }
+  }
+
+  return usesCount;
+}
+
+function main(): number {
+  if (!readDirSync || !readTextFileSync) {
+    console.error('error: vael:fs readTextFileSync/readDirSync unavailable');
+    return 1;
+  }
+  const dir = process.argv[2] ?? '.github/workflows';
+  let entries: (string | DirEntryLike)[];
+  try {
+    entries = [...readDirSync(dir)];
+  } catch (err) {
+    console.error(`error: cannot read workflows dir ${dir}: ${String(err)}`);
+    return 1;
+  }
+  const files = entries
+    .map((e) => (typeof e === 'string' ? e : e.name))
+    .filter((name) => /\.ya?ml$/i.test(name))
+    .sort();
+  if (files.length === 0) {
+    console.error(`error: no workflow .yml/.yaml files found in ${dir}`);
+    return 1;
+  }
+
+  const errors: string[] = [];
+  let totalUses = 0;
+  for (const name of files) {
+    let content: string;
+    try {
+      content = readTextFileSync(`${dir}/${name}`);
+    } catch (err) {
+      console.error(`error: cannot read ${dir}/${name}: ${String(err)}`);
+      return 1;
+    }
+    totalUses += checkFile(`${dir}/${name}`, content, errors);
+  }
+
+  if (errors.length > 0) {
+    for (const e of errors) console.error(`✗ ${e}`);
+    console.error(
+      `check-action-pins: FAILED (${errors.length} error(s) across ${files.length} workflow file(s))`,
+    );
+    return 1;
+  }
+  console.log(
+    `check-action-pins: ok (${files.length} workflow file(s), ${totalUses} pinned uses: ref(s))`,
+  );
+  return 0;
+}
+
+process.exitCode = main();

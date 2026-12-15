@@ -18,5 +18,11 @@ missing_docs = "warn"
 all = "warn"
 pedantic = "warn"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
 [profile.release]
 strip = "symbols"

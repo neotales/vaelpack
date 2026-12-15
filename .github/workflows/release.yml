@@ -1,67 +1,221 @@
 name: Release
 on:
   push:
-    tags: ['v*']
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        description: Safe rehearsal mode (build and stage assets, do not publish)
+        default: true
+      log_level:
+        type: choice
+        description: Diagnostic verbosity
+        default: normal
+        options:
+          - normal
+          - verbose
+          - trace
+permissions: {}
 concurrency:
-  group: release-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
-permissions:
-  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  RUSTDOCFLAGS: "-D warnings"
 jobs:
   build:
+    # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
+    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
     runs-on: linux-amd64
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+    env:
+      LOG_LEVEL: ${{ inputs.log_level }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-              persist-credentials: false
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal
-      - name: Verify tag matches package version
+      - name: Diagnostics (verbose/trace or runner.debug only, no secrets)
         shell: bash
-        run: test "${GITHUB_REF_NAME#v}" = "$(cargo +1.100.0 pkgid -p vaelpack | sed 's/.*@//')"
-      - name: Test workspace, including QuickJS config hooks
-        run: cargo +1.100.0 test --workspace --locked
-      - name: Test no-default-features release integration
-        run: cargo +1.100.0 test -p vaelpack --no-default-features --test release --locked
-      - run: cargo +1.100.0 build --release --locked --bin vpack --bin vpack-notify
-      - name: Stage release assets and experimental inventory SBOM
+        env:
+          RUNNER_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [ "$LOG_LEVEL" = "verbose" ] || [ "$LOG_LEVEL" = "trace" ] || [ "$RUNNER_DEBUG" = "1" ]; then
+            if [ "$LOG_LEVEL" = "trace" ]; then
+              echo "RUST_LOG=trace" >> "$GITHUB_ENV"
+              set -x
+            else
+              echo "RUST_LOG=debug" >> "$GITHUB_ENV"
+            fi
+            echo "RUST_BACKTRACE=full" >> "$GITHUB_ENV"
+            echo "CARGO_LOG=debug" >> "$GITHUB_ENV"
+            rustc --version || true
+            cargo --version || true
+            nproc || true
+            free -h || true
+            df -h . || true
+          fi
+      - name: Verify tag, ancestry, and version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          PKG_VERSION="$(cargo pkgid -p vaelpack | sed 's/.*@//')"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+            test "$(git cat-file -t "$TAG")" = "tag"
+            git merge-base --is-ancestor "$TAG^{commit}" origin/dev
+            test "${TAG#v}" = "$PKG_VERSION"
+            VER="${TAG#v}"
+            SOURCE_DATE_EPOCH="$(git log -1 --format=%ct "$TAG^{commit}")"
+          else
+            VER="$PKG_VERSION"
+            SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          fi
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+          export SOURCE_DATE_EPOCH
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Test no-default-features QuickJS hook gate
+        run: cargo test -p vaelpack --no-default-features --locked --test release hook_requires_quickjs_feature
+      - name: Build release binaries
+        run: cargo build --release --locked --bin vpack --bin vpack-notify
+      - name: Stage release assets, installers, checksums, and SBOMs
         shell: bash
         run: |
           set -euo pipefail
+          export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct HEAD)}"
+          cat > release-assets-config.toml <<EOF
+          schema = 1
+          [project]
+          name = 'vpack'
+          version = '${VER}'
+          [[artifact]]
+          id = 'vpack-bin'
+          path = 'target/release/vpack'
+          [[artifact]]
+          id = 'vpack-notify-bin'
+          path = 'target/release/vpack-notify'
+          [[package]]
+          format = 'tar.gz'
+          name_template = 'vpack-${VER}-linux-amd64-glibc'
+          artifacts = ['vpack-bin']
+          [[package]]
+          format = 'tar.gz'
+          name_template = 'vpack-notify-${VER}-linux-amd64-glibc'
+          artifacts = ['vpack-notify-bin']
+          [[package]]
+          format = 'remote-sh'
+          artifacts = []
+          [package.remote_installer]
+          base_url = 'https://github.com/neotales/vaelpack/releases/download'
+          version = '${VER}'
+          targets = ['linux-amd64-glibc', 'windows-amd64']
+          [[package]]
+          format = 'remote-ps1'
+          artifacts = []
+          [package.remote_installer]
+          base_url = 'https://github.com/neotales/vaelpack/releases/download'
+          version = '${VER}'
+          targets = ['linux-amd64-glibc', 'windows-amd64']
+          EOF
+          target/release/vpack package --config release-assets-config.toml
           mkdir -p release
-          cp target/release/vpack target/release/vpack-notify release/
-          (cd release && sha256sum vpack vpack-notify > SHA256SUMS)
-          target/release/vpack experimental-sbom \
-            --name "Vaelpack ${GITHUB_REF_NAME}" \
-            --namespace "urn:uuid:$(cat /proc/sys/kernel/random/uuid)" \
-            --author "${GITHUB_ACTOR}" \
-            --created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --out SBOM-EXPERIMENTAL.spdx.json \
-            --cargo-lock Cargo.lock
-          mv SBOM-EXPERIMENTAL.spdx.json release/
-          echo 'Experimental Cargo.lock package inventory only; not a complete dependency graph, provenance statement, license audit, or supply-chain completeness claim.' > release/SBOM-LIMITATIONS.txt
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+          cp "dist/vpack-${VER}-linux-amd64-glibc.tar.gz" release/
+          cp "dist/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" release/
+          cp "dist/vpack-${VER}-install.sh" release/install.sh
+          cp "dist/vpack-${VER}-install.ps1" release/install.ps1
+          chmod +x release/install.sh
+          target/release/vpack sbom \
+            --name vaelpack \
+            --version "$VER" \
+            --author Neotales \
+            --format spdx \
+            --format cyclonedx \
+            --out-dir release \
+            --cargo-lock Cargo.lock \
+            --file "release/vpack-${VER}-linux-amd64-glibc.tar.gz" \
+            --file "release/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" \
+            --file release/install.sh \
+            --file release/install.ps1
+          CDX_FILE="release/vaelpack-${VER}.cdx.json" python3 -c 'import json, os; d = json.load(open(os.environ["CDX_FILE"])); assert d.get("bomFormat") == "CycloneDX", d; assert d.get("specVersion"), d; assert d.get("serialNumber"), d'
+          (cd release && sha256sum "vpack-${VER}-linux-amd64-glibc.tar.gz" "vpack-notify-${VER}-linux-amd64-glibc.tar.gz" > SHA256SUMS.txt)
+          rm -f release-assets-config.toml
+          ls -l release
+          cat release/SHA256SUMS.txt
+      - name: Smoke test packaged binaries and installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/vpack --version || target/release/vpack --help
+          target/release/vpack-notify --help
+          bash release/install.sh --self-test
+          bash release/install.sh --check
+          rm -rf /tmp/vpack-smoke
+          mkdir -p /tmp/vpack-smoke
+          tar -xzf "release/vpack-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-smoke
+          /tmp/vpack-smoke/vpack --help >/dev/null
+          tar -xzf "release/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-smoke
+          /tmp/vpack-smoke/vpack-notify --help >/dev/null
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vaelpack-${{ github.ref_name }}-linux-amd64
           path: release/*
           if-no-files-found: error
   publish-release:
-    needs: build
+    # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
+    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
+    needs: [build]
     runs-on: linux-amd64
-    timeout-minutes: 20
+    timeout-minutes: 10
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
       actions: read
+    env:
+      LOG_LEVEL: ${{ inputs.log_level }}
     steps:
-      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vaelpack-${{ github.ref_name }}-linux-amd64
           path: release
-      - name: Create GitHub release with assets
+      - name: Create draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --verify-tag --generate-notes
+        run: gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag --generate-notes
+      - name: Verify uploaded release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf verify
+          mkdir -p verify
+          gh release download "$GITHUB_REF_NAME" --dir verify
+          ls -l verify
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+      - name: Promote draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

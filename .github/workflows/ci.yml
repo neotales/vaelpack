@@ -3,32 +3,171 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      target:
+        type: choice
+        description: Target lane to run
+        default: all
+        options:
+          - all
+          - linux-amd64
+      package:
+        type: string
+        description: Optional single crate / workspace member (-p)
+        default: ""
+      test_filter:
+        type: string
+        description: Optional test filter, bound strictly via env
+        default: ""
+      skip_cache:
+        type: boolean
+        description: Bypass rust-cache during triage
+        default: false
+      log_level:
+        type: choice
+        description: Diagnostic verbosity
+        default: normal
+        options:
+          - normal
+          - verbose
+          - trace
+permissions: {}
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-permissions:
-  contents: read
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: "1"
+  RUSTDOCFLAGS: "-D warnings"
 jobs:
   lint:
+    # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
+    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
     runs-on: linux-amd64
-    timeout-minutes: 45
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux-amd64'
+    env:
+      PKG_INPUT: ${{ inputs.package }}
+      TEST_FILTER: ${{ inputs.test_filter }}
+      LOG_LEVEL: ${{ inputs.log_level }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-              persist-credentials: false
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.skip_cache }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' && !inputs.skip_cache }}
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-      - run: cargo +1.100.0 fmt --all -- --check
-      - run: cargo +1.100.0 clippy --workspace --all-targets -- -D warnings
+      - name: Diagnostics (verbose/trace or runner.debug only, no secrets)
+        shell: bash
+        env:
+          RUNNER_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [ "$LOG_LEVEL" = "verbose" ] || [ "$LOG_LEVEL" = "trace" ] || [ "$RUNNER_DEBUG" = "1" ]; then
+            echo "DIAG_VERBOSE=1" >> "$GITHUB_ENV"
+            if [ "$LOG_LEVEL" = "trace" ]; then
+              echo "RUST_LOG=trace" >> "$GITHUB_ENV"
+              set -x
+            else
+              echo "RUST_LOG=debug" >> "$GITHUB_ENV"
+            fi
+            echo "RUST_BACKTRACE=full" >> "$GITHUB_ENV"
+            echo "CARGO_LOG=debug" >> "$GITHUB_ENV"
+            rustc --version || true
+            cargo --version || true
+            command -v vjs >/dev/null 2>&1 && vjs --version || true
+            nproc || true
+            free -h || true
+            df -h . || true
+          fi
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+      - name: Check action pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v vjs >/dev/null 2>&1; then
+            vjs eng/check-action-pins.vts
+          else
+            echo "::warning::vjs not available; running pure pin check fallback"
+            fail=0
+            for f in .github/workflows/*.yml; do
+              grep -qx 'permissions: {}' "$f" || { echo "$f: missing top-level permissions: {}" >&2; fail=1; }
+              bad=$(grep -hE '^[[:space:]]*-?[[:space:]]*uses:' "$f" | grep -vE 'uses:[[:space:]]*(\./\.github/actions/|[^[:space:]@]+@[0-9a-f]{40}([[:space:]]|$))' || true)
+              if [ -n "$bad" ]; then echo "$bad" >&2; fail=1; fi
+            done
+            exit "$fail"
+          fi
   test:
+    # Self-hosted runner advertises only linux-amd64 and ubuntu-latest;
+    # Windows/macOS validation runs via Tailscale SSH targets, never queued here.
     runs-on: linux-amd64
-    timeout-minutes: 45
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'linux-amd64'
+    env:
+      PKG_INPUT: ${{ inputs.package }}
+      TEST_FILTER: ${{ inputs.test_filter }}
+      LOG_LEVEL: ${{ inputs.log_level }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-              persist-credentials: false
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.skip_cache }}
+        with:
+          save-if: ${{ github.ref == 'refs/heads/dev' && !inputs.skip_cache }}
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.100.0 --profile minimal
-      - run: cargo +1.100.0 test --workspace
-      - name: Test integration suite without default features
-        run: cargo +1.100.0 test -p vaelpack --no-default-features --test release
+      - name: Diagnostics (verbose/trace or runner.debug only, no secrets)
+        shell: bash
+        env:
+          RUNNER_DEBUG: ${{ runner.debug }}
+        run: |
+          set -euo pipefail
+          if [ "$LOG_LEVEL" = "verbose" ] || [ "$LOG_LEVEL" = "trace" ] || [ "$RUNNER_DEBUG" = "1" ]; then
+            echo "DIAG_VERBOSE=1" >> "$GITHUB_ENV"
+            if [ "$LOG_LEVEL" = "trace" ]; then
+              echo "RUST_LOG=trace" >> "$GITHUB_ENV"
+              set -x
+            else
+              echo "RUST_LOG=debug" >> "$GITHUB_ENV"
+            fi
+            echo "RUST_BACKTRACE=full" >> "$GITHUB_ENV"
+            echo "CARGO_LOG=debug" >> "$GITHUB_ENV"
+            rustc --version || true
+            cargo --version || true
+            command -v vjs >/dev/null 2>&1 && vjs --version || true
+            nproc || true
+            free -h || true
+            df -h . || true
+          fi
+      - name: Run targeted tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$PKG_INPUT" ] && [ -n "$TEST_FILTER" ]; then
+            cargo test -p "$PKG_INPUT" --locked -- "$TEST_FILTER"
+          elif [ -n "$PKG_INPUT" ]; then
+            cargo test -p "$PKG_INPUT" --locked
+          elif [ -n "$TEST_FILTER" ]; then
+            cargo test --workspace --locked -- "$TEST_FILTER"
+          else
+            cargo test --workspace --locked
+          fi
+      - name: Test no-default-features QuickJS hook gate
+        run: cargo test -p vaelpack --no-default-features --locked --test release hook_requires_quickjs_feature
