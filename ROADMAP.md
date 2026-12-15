@@ -85,3 +85,5 @@ configuration alongside TOML and YAML.
 - [x] Add root repository guidance, per-crate READMEs, dependency policy, and pinned CI/security/release workflow scaffolding.
 - [ ] When refactoring the CLI binaries, move `vpack` and `vpack-notify` from `crates/` into `apps/` and update workspace documentation and release artifacts.
 - [ ] Enable trusted crates.io publishing only after release credentials and provenance policy are established; tag builds currently validate and build without publishing.
+
+- Vaelget/`.vpkg` integration is deferred until the `vaelget-*` crates graduate from `prototypes` and publish to crates.io.

@@ -21,11 +21,6 @@ pub fn run_release(
     let mut publish_dir: Option<PathBuf> = None;
     let mut changelog_out: Option<PathBuf> = None;
     let mut notify_bin: Option<PathBuf> = None;
-    let mut publish_vaelget: Option<PathBuf> = None;
-    let mut vaelget_init = false;
-    let mut vaelget_name = "vaelget".to_owned();
-    let mut vaelget_base_url = None;
-    let mut vaelget_force = false;
     let mut publish_forge: Option<String> = None;
     let (mut forge_owner, mut forge_repo, mut forge_tag, mut forge_token_env, mut forge_api_base) =
         (None, None, None, None, None);
@@ -69,17 +64,6 @@ pub fn run_release(
                     args.next().ok_or("missing --notify-bin path")?,
                 ));
             }
-            "--publish-vaelget" => {
-                publish_vaelget = Some(PathBuf::from(
-                    args.next().ok_or("missing --publish-vaelget path")?,
-                ));
-            }
-            "--vaelget-init" => vaelget_init = true,
-            "--vaelget-name" => vaelget_name = args.next().ok_or("missing --vaelget-name value")?,
-            "--vaelget-base-url" => {
-                vaelget_base_url = Some(args.next().ok_or("missing --vaelget-base-url value")?);
-            }
-            "--vaelget-force" => vaelget_force = true,
             "--publish-forge" => {
                 publish_forge = Some(args.next().ok_or("missing --publish-forge forge")?);
             }
@@ -177,35 +161,6 @@ pub fn run_release(
         if !dry_run && let Some(out_dir) = &publish_dir {
             vaelpack_plan::publish_files(&assets, out_dir)?;
             published_dir = Some(out_dir.display().to_string());
-        }
-        if let Some(registry) = publish_vaelget {
-            let files = if git_files.is_empty() {
-                assets.clone()
-            } else {
-                git_files.clone()
-            };
-            let result = if dry_run {
-                serde_json::json!({
-                    "registry": registry,
-                    "dry_run": true,
-                    "files": files.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect::<Vec<_>>(),
-                    "init": vaelget_init,
-                    "force": vaelget_force,
-                })
-            } else {
-                let records = vaelpack_plan::vpkg::publish_to_registry(
-                    &vaelpack_plan::vpkg::RegistryPublishOptions {
-                        root: registry.clone(),
-                        init: vaelget_init,
-                        name: vaelget_name,
-                        base_url: vaelget_base_url,
-                        force: vaelget_force,
-                    },
-                    &files,
-                )?;
-                serde_json::json!({"registry": registry, "dry_run": false, "records": records})
-            };
-            published.insert("vaelget".into(), result);
         }
         if let Some(forge_name) = publish_forge {
             let forge = vaelpack_github::forge::ForgeKind::parse(&forge_name)?;

@@ -4,7 +4,7 @@ Vaelpack is a Rust CLI workspace providing `vpack` and standalone `vpack-notify`
 
 ## Layout
 
-This product currently has eight workspace crates under `crates/`; the CLI binaries remain in `crates/vaelpack` and `crates/vaelpack-notify`. Keep this documented flat CLI arrangement while it remains suitable; plan an `apps/` split when refactoring the CLI binary. `vendor/vaelget` is a git submodule and is excluded from the workspace. Examples and TypeScript declarations are part of the user-facing contract.
+This product currently has eight workspace crates under `crates/`; the CLI binaries remain in `crates/vaelpack` and `crates/vaelpack-notify`. Keep this documented flat CLI arrangement while it remains suitable; plan an `apps/` split when refactoring the CLI binary. Examples and TypeScript declarations are part of the user-facing contract.
 
 ## Rust and checks
 

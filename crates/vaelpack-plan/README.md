@@ -19,8 +19,8 @@ vaelpack-plan = { path = "../vaelpack-plan" }
 
 - **Load configuration:** `vaelpack_plan::load(&path)` returns a validated `Plan`; `load_with_options` accepts `LoadOptions` for configuration loading.
 - **Build and package:** `vaelpack_plan::build(&plan)` executes planned builders, while `package(&plan)` emits configured package formats. `publish_dir` copies planned release outputs into a directory.
-- **Use feature gates:** `quickjs` enables the script runtime, `vaeljs` aliases `quickjs`, and `vaelget` (enabled by default) enables native Vaelget package and registry integration.
-- **Verify:** `cargo test -p vaelpack-plan` exercises planning and package generation; `cargo test -p vaelpack-plan --no-default-features` checks the no-Vaelget build.
+- **Use feature gates:** `quickjs` enables the script runtime, `vaeljs` aliases `quickjs`.
+- **Verify:** `cargo test -p vaelpack-plan` exercises planning and package generation.
 
 ## Licence
 

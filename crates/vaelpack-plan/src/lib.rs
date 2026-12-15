@@ -32,13 +32,10 @@ pub mod sbom;
 mod scoop;
 pub mod template;
 pub mod universal;
-pub mod vpkg;
 mod winget;
 
 pub use arch::{ArchPreset, CanonicalArch};
 pub use js_config::LoadOptions;
-#[cfg(feature = "vaelget")]
-pub use {vaelget_core, vaelget_manifest, vaelget_registry, vaelget_vpkg};
 /// Errors produced while loading, planning or executing a release.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -233,8 +230,6 @@ pub const FORMATS: &[(&str, bool)] = &[
     ("chocolatey", true),
     ("brew", true),
     ("ports", true),
-    ("vpkg", cfg!(feature = "vaelget")),
-    ("ngp", cfg!(feature = "vaelget")),
     ("wix", true),
     ("msi", true),
     ("msix", true),
@@ -469,9 +464,6 @@ pub struct Package {
     /// `FreeBSD` Ports skeleton metadata (`ports`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ports: Option<ports::PortsMetadata>,
-    /// Vaelget `.vpkg` package metadata (`vpkg` / `ngp`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vpkg: Option<vpkg::VpkgMetadata>,
     /// macOS `.pkg` installer metadata (`macos-pkg`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macos_pkg: Option<macos_pkg::MacosPkgMetadata>,
@@ -1686,8 +1678,6 @@ fn expand_matrix(plan: &mut Plan) -> Result<(), Error> {
                     | "deb"
                     | "rpm"
                     | "pacman"
-                    | "vpkg"
-                    | "ngp"
                     | "macos-pkg"
                     | "npm"
                     | "cargo-binstall"
@@ -4207,8 +4197,6 @@ fn package_filename(plan: &Plan, package: &Package) -> Result<String, Error> {
         }
     } else if package.format == "ports" {
         format!("{}-{}-port.tar.gz", plan.project.name, plan.project.version)
-    } else if matches!(package.format.as_str(), "vpkg" | "ngp") {
-        vpkg::output_filename(plan, package)?
     } else if package.format == "macos-pkg" {
         macos_pkg::output_filename(plan, package)?
     } else if let Some(target) = &package.target {
@@ -4716,8 +4704,6 @@ fn validate_package_target(plan: &Plan, package: &Package) -> Result<(), Error> 
                     | "docker"
                     | "oci"
                     | "ports"
-                    | "vpkg"
-                    | "ngp"
                     | "macos-pkg"
                     | "msi"
                     | "wix"
@@ -4767,9 +4753,6 @@ fn validate_output_paths(plan: &Plan, package_preflight: bool) -> Result<(), Err
         }
         if package.format.starts_with("install.") && package.artifacts.len() != 1 {
             return Err("installer requires exactly one artifact".into());
-        }
-        if matches!(package.format.as_str(), "vpkg" | "ngp") {
-            vpkg::validate(plan, package)?;
         }
         if package.format == "macos-pkg" {
             macos_pkg::validate(package)?;
@@ -5296,8 +5279,6 @@ fn package_with_outputs_inner(
                 plan,
                 package.ports.as_ref().ok_or("ports requires metadata")?,
             )?;
-        } else if matches!(package.format.as_str(), "vpkg" | "ngp") {
-            vpkg::write(&dest, plan, package, &paths)?;
         } else if package.format == "macos-pkg" {
             macos_pkg::write(&dest, plan, package, &paths)?;
         } else if package.format == "brew" {

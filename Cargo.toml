@@ -1,6 +1,5 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["vendor/vaelget"]
 resolver = "3"
 
 [workspace.package]

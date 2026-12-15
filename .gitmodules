@@ -1,4 +1,0 @@
-[submodule "vendor/vaelget"]
-	path = vendor/vaelget
-	url = git@github.com:neotales/vaelget.git
-	branch = prototypes

@@ -5,7 +5,6 @@ mod pro_cli;
 mod release_cli;
 mod sbom;
 mod sign;
-mod vpkg_cli;
 
 use std::{
     io::{IsTerminal, Write as _},
@@ -56,8 +55,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let command = args.next().ok_or("expected a command (try --help)")?;
     if matches!(command.as_str(), "--help" | "-h") {
         println!(
-            "vpack commands:\n  init [--ts|--js|--toml|--yaml] [--name NAME]\n  schema [--dts|--json]\n  plan [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  tui [--config PATH]\n  gui [--config PATH]\n  build [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  package [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  release [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH] [--skip-build] [--skip-publish] [--skip-announce] [--publish-dir PATH] [--publish-vaelget PATH] [--publish-forge FORGE --owner OWNER --repo REPO] [--publish-git-repo PATH --file PATH...] [--push] [--dry-run]\n  publish --to dir --out PATH [--config PATH]\n  publish --to git-repo --repo-dir PATH [--dest SUBDIR] --file PATH... [--commit-message MSG] [--push] [--dry-run]\n  publish --to vaelget --registry PATH [--init] [--name NAME] [--base-url URL] [--force] [--file PATH...] [--config PATH]\n  publish --to github|gitlab|gitea|forgejo --owner OWNER --repo REPO --tag TAG --token-env NAME --title TITLE --notes-file PATH --asset PATH... [--api-base HTTPS_URL] [--draft] [--prerelease] [--dry-run]
-  vpkg inspect FILE
+            "vpack commands:\n  init [--ts|--js|--toml|--yaml] [--name NAME]\n  schema [--dts|--json]\n  plan [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  tui [--config PATH]\n  gui [--config PATH]\n  build [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  package [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH]\n  release [--config PATH] [--snapshot] [--nightly] [--target OS-ARCH] [--skip-build] [--skip-publish] [--skip-announce] [--publish-dir PATH] [--publish-forge FORGE --owner OWNER --repo REPO] [--publish-git-repo PATH --file PATH...] [--push] [--dry-run]\n  publish --to dir --out PATH [--config PATH]\n  publish --to git-repo --repo-dir PATH [--dest SUBDIR] --file PATH... [--commit-message MSG] [--push] [--dry-run]\n  publish --to github|gitlab|gitea|forgejo --owner OWNER --repo REPO --tag TAG --token-env NAME --title TITLE --notes-file PATH --asset PATH... [--api-base HTTPS_URL] [--draft] [--prerelease] [--dry-run]
   checksum --algorithm ALGORITHM FILE...\n  formats\n  experimental-sbom --name NAME --namespace urn:uuid:UUID --author PERSON --created YYYY-MM-DDTHH:MM:SSZ --out FILE --file FILE [--file FILE...]\n\nExperimental SBOM WIP: selected file inventory only; no dependency discovery, license assertions, supply-chain completeness or full SPDX conformance claim. Linux with trusted procfs, current directory and temporary directory required. Input and output names must be single relative filenames in the current directory; at most 128 inputs, each at most 1 GiB, are copied temporarily. Existing outputs are never overwritten. Concurrent input mutation may yield a mixed snapshot. Metadata and filenames appear in output: do not provide credentials. --author must name the actual person who created the document, not an organization or project. Caller must supply the actual document creation time and a globally unique namespace for each changed document; neither can be verified here.\n\nGitHub dry-run: Linux only; requires accessible trusted procfs. Parent symlinks are followed, so path parents and mount namespace must be trusted. Concurrent file mutation can produce a mixed hash; the plan is not an upload snapshot. Other platforms fail closed. "
         );
         println!(
@@ -80,9 +78,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if command == "announce" {
         return pro_cli::run_announce(args);
-    }
-    if command == "vpkg" {
-        return vpkg_cli::run_vpkg(args);
     }
     if command == "release" {
         return release_cli::run_release(args);
@@ -113,9 +108,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return sign::run(args);
     }
     let args: Vec<String> = args.collect();
-    if command == "publish" && publish_target(&args)? == Some("vaelget") {
-        return vpkg_cli::run_publish_vaelget(&args);
-    }
     if command == "publish" && publish_target(&args)? == Some("git-repo") {
         return release_cli::run_publish_git_repo(&args);
     }

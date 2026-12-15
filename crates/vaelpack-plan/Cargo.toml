@@ -11,15 +11,9 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["vaelget"]
+default = []
 quickjs = ["vaelpack-script/quickjs"]
 vaeljs = ["quickjs"]
-vaelget = [
-    "dep:vaelget-core",
-    "dep:vaelget-manifest",
-    "dep:vaelget-vpkg",
-    "dep:vaelget-registry",
-]
 
 [dependencies]
 thiserror = "2"
@@ -44,10 +38,6 @@ neotales-sprig = "0.1.0"
 vaelpack-checksum = { path = "../vaelpack-checksum" }
 vaelpack-archive = { path = "../vaelpack-archive" }
 vaelpack-script = { path = "../vaelpack-script", default-features = false }
-vaelget-core = { path = "../../vendor/vaelget/crates/vaelget-core", optional = true }
-vaelget-manifest = { path = "../../vendor/vaelget/crates/vaelget-manifest", optional = true }
-vaelget-vpkg = { path = "../../vendor/vaelget/crates/vaelget-vpkg", optional = true }
-vaelget-registry = { path = "../../vendor/vaelget/crates/vaelget-registry", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
