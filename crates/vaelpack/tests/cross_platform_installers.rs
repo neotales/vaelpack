@@ -304,8 +304,31 @@ fn start_tls_redirect_server(
         &script,
         r#"param([int]$Port,[int]$PlainPort,[string]$ReadyFile,[string]$CountFile)
 $ErrorActionPreference='Stop'
-$cert = New-SelfSignedCertificate -DnsName '127.0.0.1' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 -NotAfter ((Get-Date).AddDays(1))
+$listener=$null; $cert=$null; $raw=$null; $rsa=$null
 try {
+$rsa = [System.Security.Cryptography.RSA]::Create(2048)
+$req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+    "CN=127.0.0.1",
+    $rsa,
+    [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
+)
+$raw = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddMinutes(-5), [DateTimeOffset]::UtcNow.AddHours(1))
+$pfx = $raw.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, "pw")
+$cert = $null
+try {
+    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        $pfx, "pw",
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::UserKeySet -bor
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+    )
+} catch {
+    $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+        $pfx, "pw",
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::MachineKeySet -bor
+        [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
+    )
+}
 $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$Port); $listener.Start()
 [IO.File]::WriteAllText($ReadyFile,'ready')
 while($true){
@@ -322,7 +345,12 @@ $bytes=[Text.Encoding]::ASCII.GetBytes($resp)
 $ssl.Write($bytes,0,$bytes.Length); $ssl.Flush(); $ssl.Dispose()
 } catch {} finally { try{$client.Close()}catch{} }
 }
-} finally { if($cert){ Remove-Item ("Cert:\CurrentUser\My\"+$cert.Thumbprint) -ErrorAction SilentlyContinue } }
+} finally {
+if($null -ne $listener){ $listener.Stop() }
+if($null -ne $cert){ $cert.Dispose() }
+if($null -ne $raw){ $raw.Dispose() }
+if($null -ne $rsa){ $rsa.Dispose() }
+}
 "#,
     )
     .expect("failed to write the PowerShell TLS redirect server script");
@@ -790,7 +818,7 @@ function Unused-HttpTransport",
     assert_ne!(mocked, release);
     let mocked = mocked.replace(
         "function Install-VerifiedPayload",
-        "function Unblock-File([string]$Path) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
+        "function Unblock-File([string]$LiteralPath) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
     );
     assert!(mocked.contains("UNBLOCK_MARKER"));
     fs::write(root.join("release-offline.ps1"), &mocked).unwrap();
@@ -857,13 +885,13 @@ fn ps_release_https_redirect(root: &Path, interpreter: &str) {
     // remain untouched.
     let mocked = release.replace(
         "$Client = [Net.Http.HttpClient]::new($Handler)",
-        "$Handler.ServerCertificateCustomValidationCallback = { param($Sender, $Certificate, $Chain, $SslPolicyErrors) $true }\n    $Client = [Net.Http.HttpClient]::new($Handler)",
+        "if ($PSVersionTable.PSEdition -eq 'Desktop') {\n        [Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }\n    } else {\n        $Handler.ServerCertificateCustomValidationCallback = { param($Sender, $Certificate, $Chain, $SslPolicyErrors) $true }\n    }\n    $Client = [Net.Http.HttpClient]::new($Handler)",
     );
     assert_ne!(mocked, release);
     assert!(mocked.contains("AllowAutoRedirect = $false"));
     let mocked = mocked.replace(
         "function Install-VerifiedPayload",
-        "function Unblock-File([string]$Path) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
+        "function Unblock-File([string]$LiteralPath) { [IO.File]::WriteAllText($env:UNBLOCK_MARKER, 'unblocked') }\nfunction Install-VerifiedPayload",
     );
     fs::write(root.join("release-redirect.ps1"), &mocked).unwrap();
     let dest = root.join("ps-redirect-dest");
