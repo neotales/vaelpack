@@ -365,25 +365,22 @@ fn docker_buildx_scratch_image_platform_interop() {
         }
         return;
     }
+    // A daemon is present, so buildx is unconditionally required: never
+    // silently skip real interop on a host with a running Docker daemon.
     let buildx = Command::new("docker").args(["buildx", "version"]).output();
-    let buildx_ok = buildx.as_ref().is_ok_and(|o| o.status.success());
-    if !buildx_ok {
-        if require_buildx {
-            match &buildx {
-                Ok(out) => panic!(
-                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker buildx \
-                     version` failed (status: {}):\nstdout: {}\nstderr: {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                ),
-                Err(err) => panic!(
-                    "VPACK_REQUIRE_DOCKER_BUILDX=1 but `docker buildx \
-                     version` could not run: {err}"
-                ),
-            }
-        }
-        return;
+    match &buildx {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => panic!(
+            "`docker info` succeeded (daemon present) but `docker buildx \
+             version` failed (status: {}):\nstdout: {}\nstderr: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        Err(err) => panic!(
+            "`docker info` succeeded (daemon present) but `docker buildx \
+             version` could not run: {err}"
+        ),
     }
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

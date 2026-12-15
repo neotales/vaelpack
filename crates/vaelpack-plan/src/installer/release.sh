@@ -89,10 +89,20 @@ archive_tool() {
     fi
 }
 
+list_archive() {
+    local flag=$1 out=$2 pipe_status=0
+    "$tool" "$flag" archive | head -c 4194305 > "$out" || pipe_status=$?
+    if [[ $(wc -c < "$out") -gt 4194304 ]]; then
+        rm -f -- names types
+        die 'archive listing exceeds size limit'
+    fi
+    [[ "$pipe_status" = 0 ]] || { rm -f -- names types; die 'cannot list archive'; }
+}
+
 select_member() {
     local entry detail count=0 member=
-    "$tool" -tPf archive > names || die 'cannot list archive'
-    "$tool" -tvPf archive > types || die 'cannot list archive types'
+    list_archive -tPf names
+    list_archive -tvPf types
     while IFS= read -r entry; do
         IFS= read -r detail <&3 || die 'inconsistent archive listings'
         if [[ "$host_os" = windows ]]; then

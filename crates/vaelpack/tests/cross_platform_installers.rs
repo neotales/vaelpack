@@ -995,6 +995,25 @@ function Get-RealInstallItem",
     );
 }
 
+#[cfg(any(unix, windows))]
+fn write_listing_bomb_tar_gz(path: &Path) {
+    let file = fs::File::create(path).unwrap();
+    let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut builder = tar::Builder::new(gzip);
+    for index in 0..25_000u32 {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        header.set_size(0);
+        let name = format!("{index:05}{}", "a".repeat(195));
+        builder.append_data(&mut header, name, &[][..]).unwrap();
+    }
+    let mut header = tar::Header::new_gnu();
+    header.set_mode(0o755);
+    header.set_size(u64::try_from(PAYLOAD.len()).unwrap());
+    builder.append_data(&mut header, "my-app", PAYLOAD).unwrap();
+    builder.into_inner().unwrap().finish().unwrap();
+}
+
 #[cfg(windows)]
 fn locate_git_bash() -> PathBuf {
     let mut tried: Vec<PathBuf> = vec![
@@ -1118,6 +1137,41 @@ fn windows_git_bash_https_redirect(root: &Path, git_bash: &Path) {
 }
 
 #[cfg(windows)]
+fn windows_offline_curl(root: &Path, stem: &str) -> (PathBuf, PathBuf) {
+    let shim = root.join(format!("{stem}-shim"));
+    fs::create_dir(&shim).unwrap();
+    fs::write(
+        shim.join("curl"),
+        r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" = -q ]] || exit 10
+proto= redir= out= url=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --proto) proto=$2; shift ;;
+        --proto-redir) redir=$2; shift ;;
+        --output) out=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+[[ "$proto" = '=https' && "$redir" = '=https' ]] || exit 12
+cp -- "$MOCK/${url#https://example.org/download/}" "$out"
+printf 200
+"#,
+    )
+    .unwrap();
+    let bash_env = root.join(format!("{stem}-env.sh"));
+    fs::write(
+        &bash_env,
+        "MOCK=$(cygpath -u -- \"$MOCK\"); export MOCK; \
+         export PATH=\"$(cygpath -u -- \"$SHIM_DIR\"):$PATH\"\n",
+    )
+    .unwrap();
+    (shim, bash_env)
+}
+
+#[cfg(windows)]
 fn windows_git_bash_rejects_oversized_zip(root: &Path, git_bash: &Path) {
     use std::io::Write as _;
     let release = root.join("v1.2.3");
@@ -1143,36 +1197,7 @@ fn windows_git_bash_rejects_oversized_zip(root: &Path, git_bash: &Path) {
         format!("{digest}  {archive_name}\n"),
     )
     .unwrap();
-    let shim = root.join("bomb-shim");
-    fs::create_dir(&shim).unwrap();
-    fs::write(
-        shim.join("curl"),
-        r#"#!/usr/bin/env bash
-set -eu
-[[ "$1" = -q ]] || exit 10
-proto= redir= out= url=
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --proto) proto=$2; shift ;;
-        --proto-redir) redir=$2; shift ;;
-        --output) out=$2; shift ;;
-        https://*) url=$1 ;;
-    esac
-    shift
-done
-[[ "$proto" = '=https' && "$redir" = '=https' ]] || exit 12
-cp -- "$MOCK/${url#https://example.org/download/}" "$out"
-printf 200
-"#,
-    )
-    .unwrap();
-    let bash_env = root.join("bomb-env.sh");
-    fs::write(
-        &bash_env,
-        "MOCK=$(cygpath -u -- \"$MOCK\"); export MOCK; \
-         export PATH=\"$(cygpath -u -- \"$SHIM_DIR\"):$PATH\"\n",
-    )
-    .unwrap();
+    let (shim, bash_env) = windows_offline_curl(root, "bomb");
     let dest = root.join("bomb-dest");
     let mut command = Command::new(git_bash);
     command.arg(root.join(REMOTE_SH));
@@ -1187,6 +1212,47 @@ printf 200
         .output()
         .unwrap();
     expect_error(&output, "executable exceeds size limit");
+    assert!(!dest.exists());
+}
+
+#[cfg(windows)]
+fn windows_git_bash_rejects_listing_bomb(root: &Path, git_bash: &Path) {
+    let release = root.join("v1.2.3");
+    fs::create_dir_all(&release).unwrap();
+    let archive_name = "my-app-1.2.3-linux-amd64-glibc.tar.gz";
+    let archive = release.join(archive_name);
+    write_listing_bomb_tar_gz(&archive);
+    let digest = vaelpack_checksum::hash("sha256", &archive).unwrap();
+    fs::write(
+        release.join("SHA256SUMS.txt"),
+        format!("{digest}  {archive_name}\n"),
+    )
+    .unwrap();
+    let (shim, bash_env) = windows_offline_curl(root, "listing-bomb");
+    let dest = root.join("listing-bomb-dest");
+    let mut command = Command::new(git_bash);
+    command.arg(root.join(REMOTE_SH));
+    clean_env(&mut command, root);
+    let output = command
+        .args([
+            "--os",
+            "linux",
+            "--arch",
+            "amd64",
+            "--libc",
+            "glibc",
+            "--version",
+            "v1.2.3",
+            "--install-dir",
+        ])
+        .arg(&dest)
+        .env("HOME", root.join("home"))
+        .env("BASH_ENV", &bash_env)
+        .env("SHIM_DIR", &shim)
+        .env("MOCK", root)
+        .output()
+        .unwrap();
+    expect_error(&output, "archive listing exceeds size limit");
     assert!(!dest.exists());
 }
 
@@ -1244,6 +1310,7 @@ fn windows_git_bash_local_and_release_installers() {
 
     windows_git_bash_https_redirect(root, &bash_exe);
     windows_git_bash_rejects_oversized_zip(root, &bash_exe);
+    windows_git_bash_rejects_listing_bomb(root, &bash_exe);
     assert!(!root.join("executed").exists());
 }
 
@@ -1780,6 +1847,43 @@ esac
                 .output()
                 .unwrap(),
             "executable exceeds size limit",
+        );
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
+        assert!(!root.join("executed").exists());
+    }
+
+    #[test]
+    fn bash_release_rejects_listing_bomb() {
+        let root = fixture();
+        let root = root.path();
+        mock_curl(root);
+        let release = root.join("v1.2.3");
+        fs::create_dir(&release).unwrap();
+        let archive = release.join(ARCHIVE);
+        write_listing_bomb_tar_gz(&archive);
+        manifest(&release, &[ARCHIVE]);
+        let dest = root.join("listing-bomb-dest");
+        let staged = root.join("listing-bomb-temp");
+        fs::create_dir(&staged).unwrap();
+        expect_error(
+            &remote(root)
+                .args([
+                    "--os",
+                    "linux",
+                    "--arch",
+                    "amd64",
+                    "--libc",
+                    "glibc",
+                    "--version",
+                    "v1.2.3",
+                    "--install-dir",
+                ])
+                .arg(&dest)
+                .env("TMPDIR", &staged)
+                .output()
+                .unwrap(),
+            "archive listing exceeds size limit",
         );
         assert!(!dest.exists());
         assert_eq!(fs::read_dir(&staged).unwrap().count(), 0);
