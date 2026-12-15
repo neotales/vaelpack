@@ -107,21 +107,56 @@ function Get-TarPath {
     return $null
 }
 
+function Read-TarLines([string]$TarPath, [string]$Stage, [string]$Arguments) {
+    # Use a bare filename with $Stage as working directory so even a
+    # non-System32 GNU tar on Windows never sees a 'C:\' drive prefix
+    # (MSYS2/Git tar treats 'C:' as a remote host). Stream the listing and
+    # kill tar on overflow so a listing bomb cannot exhaust memory first.
+    $Info = [Diagnostics.ProcessStartInfo]::new($TarPath, $Arguments)
+    $Info.WorkingDirectory = $Stage
+    $Info.UseShellExecute = $false
+    $Info.RedirectStandardOutput = $true
+    $Process = [Diagnostics.Process]::new()
+    $Process.StartInfo = $Info
+    $Lines = [Collections.Generic.List[string]]::new()
+    try {
+        [void]$Process.Start()
+        $Chars = 0L
+        while ($true) {
+            $Line = $Process.StandardOutput.ReadLine()
+            if ($null -eq $Line) { break }
+            $Lines.Add($Line)
+            $Chars += $Line.Length + 1
+            if ($Chars -gt 4194304) {
+                try { $Process.Kill() } catch {}
+                $Process.WaitForExit()
+                throw 'Archive listing exceeds size limit'
+            }
+            if ($Lines.Count -ge 10000) {
+                try { $Process.Kill() } catch {}
+                $Process.WaitForExit()
+                throw 'Too many archive entries'
+            }
+        }
+        $Process.WaitForExit()
+        if ($Process.ExitCode -ne 0) { throw 'Cannot list archive' }
+    } finally {
+        if (!$Process.HasExited) {
+            try { $Process.Kill(); $Process.WaitForExit() } catch {}
+        }
+        $Process.Dispose()
+    }
+    return ,$Lines.ToArray()
+}
+
 function Read-TarPayload([string]$Stage, [string]$ExpectedBin) {
     $TarPath = Get-TarPath
     if (!$TarPath) { throw 'tar is required to extract tar.gz archives' }
-    # Use a bare filename with $Stage as working directory so even a
-    # non-System32 GNU tar on Windows never sees a 'C:\' drive prefix
-    # (MSYS2/Git tar treats 'C:' as a remote host).
-    Push-Location -LiteralPath $Stage
-    try {
-        $Names = @(& $TarPath -tPf archive)
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot list archive' }
-        $Types = @(& $TarPath -tvPf archive)
-        if ($LASTEXITCODE -ne 0 -or $Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
-            throw 'Invalid archive listings'
-        }
-    } finally { Pop-Location }
+    $Names = Read-TarLines $TarPath $Stage '-tPf archive'
+    $Types = Read-TarLines $TarPath $Stage '-tvPf archive'
+    if ($Names.Count -ne $Types.Count -or $Names.Count -gt 10000) {
+        throw 'Invalid archive listings'
+    }
     $Member = $null
     for ($I = 0; $I -lt $Names.Count; $I++) {
         $Name = $Names[$I]

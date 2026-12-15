@@ -1,0 +1,190 @@
+/**
+ * Verify a staged/downloaded vaelpack release directory whose assets were
+ * built for the `latest` pointer, including a real loopback HTTPS
+ * `latest` install smoke test.
+ *
+ * Usage: vjs eng/verify-release-latest.vts <verify-dir> <version>
+ *
+ * Asserts <verify-dir>/latest.txt equals `v<version>`, the generated
+ * install.sh passes --self-test and --check (with the GitHub
+ * /releases/latest/download/latest.txt lookup URL), the packaged
+ * vpack / vpack-notify binaries report the expected --version and serve
+ * --help, and an unpinned install through a local HTTPS redirect
+ * (/releases/latest/download/latest.txt -> 302
+ * /releases/download/v<version>/latest.txt) installs a working vpack.
+ * All temporary files and the loopback server are cleaned up in
+ * `finally`.
+ */
+
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import process from 'node:process';
+
+type RunOptions = { cwd?: string; env?: Record<string, string | undefined> };
+
+function runText(cmd: string, args: string[], opts: RunOptions = {}): string {
+  const res = spawnSync(cmd, args, { encoding: 'utf8', ...opts });
+  const out = `${res.stdout ?? ''}`;
+  if (res.error || res.status !== 0) {
+    throw new Error(
+      `${cmd} ${args.join(' ')} failed (status ${res.status ?? '?'})\nstdout: ${out}\nstderr: ${res.stderr ?? ''}${res.error ? String(res.error) : ''}`,
+    );
+  }
+  return out;
+}
+
+function assertEq(label: string, actual: string, expected: string): void {
+  if (actual.trim() !== expected) {
+    throw new Error(`${label}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual.trim())}`);
+  }
+}
+
+function sleepSync(seconds: string): void {
+  spawnSync('sleep', [seconds], { encoding: 'utf8' });
+}
+
+// Local HTTPS redirect server: latest/download/latest.txt 302s to the
+// pinned-version path, which serves files from the verify directory.
+function serverPyLines(): string[] {
+  return [
+    'import ssl, sys',
+    'from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer',
+    'from pathlib import Path',
+    'from urllib.parse import urlparse',
+    'verify_dir, cert, key, ready, ver = sys.argv[1:6]',
+    'class Handler(BaseHTTPRequestHandler):',
+    '    def do_GET(self):',
+    '        path = urlparse(self.path).path',
+    '        if path.endswith("/releases/latest/download/latest.txt"):',
+    '            self.send_response(302)',
+    '            self.send_header("Location", f"/neotales/vaelpack/releases/download/v{ver}/latest.txt")',
+    '            self.send_header("Content-Length", "0")',
+    '            self.end_headers()',
+    '            return',
+    '        if path.startswith(f"/neotales/vaelpack/releases/download/v{ver}/"):',
+    '            file = Path(verify_dir) / Path(path).name',
+    '            if file.is_file():',
+    '                data = file.read_bytes()',
+    '                self.send_response(200)',
+    '                self.send_header("Content-Length", str(len(data)))',
+    '                self.end_headers()',
+    '                self.wfile.write(data)',
+    '                return',
+    '        self.send_response(404)',
+    '        self.send_header("Content-Length", "0")',
+    '        self.end_headers()',
+    '    def log_message(self, format, *args):',
+    '        pass',
+    'server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)',
+    'ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)',
+    'ctx.load_cert_chain(cert, key)',
+    'server.socket = ctx.wrap_socket(server.socket, server_side=True)',
+    'Path(ready).write_text(str(server.server_address[1]))',
+    'server.serve_forever()',
+    '',
+  ];
+}
+
+function loopbackLatestSmoke(verifyDir: string, version: string, root: string): void {
+  const installSh = join(verifyDir, 'install.sh');
+  const smokeBin = join(root, 'smoke-bin');
+  mkdirSync(smokeBin, { recursive: true });
+  const cert = join(root, 'cert.pem');
+  const key = join(root, 'key.pem');
+  const portFile = join(root, 'port.txt');
+  const serverPy = join(root, 'server.py');
+  writeFileSync(serverPy, serverPyLines().join('\n'));
+  runText('openssl', [
+    'req', '-x509', '-newkey', 'rsa:2048', '-keyout', key, '-out', cert,
+    '-days', '1', '-nodes', '-subj', '/CN=127.0.0.1',
+    '-addext', 'subjectAltName=IP:127.0.0.1',
+  ]);
+  const logPath = join(root, 'server.log');
+  const serverArgs = [serverPy, verifyDir, cert, key, portFile, version]
+    .map((a) => JSON.stringify(a))
+    .join(' ');
+  const server = spawn('sh', ['-c', `exec python3 ${serverArgs} > ${JSON.stringify(logPath)} 2>&1`], {
+    stdio: 'ignore',
+  });
+  try {
+    for (let i = 0; i < 50 && !existsSync(portFile); i++) sleepSync('0.1');
+    if (!existsSync(portFile)) {
+      throw new Error(`loopback HTTPS server did not become ready (see ${join(root, 'server.log')})`);
+    }
+    const port = readFileSync(portFile, 'utf8').trim();
+    const realCurl = runText('sh', ['-c', 'command -v curl']).trim();
+    if (!realCurl) throw new Error('curl not found on PATH');
+    const shimDir = join(root, 'shim');
+    mkdirSync(shimDir, { recursive: true });
+    const shim = join(shimDir, 'curl');
+    writeFileSync(shim, `#!/usr/bin/env bash\nexec ${JSON.stringify(realCurl)} --cacert ${JSON.stringify(cert)} "$@"\n`);
+    chmodSync(shim, 0o755);
+    const baseUrl = `https://127.0.0.1:${port}/neotales/vaelpack/releases/download`;
+    runText('bash', [installSh, '--base-url', baseUrl, '--install-dir', smokeBin], {
+      env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ''}` },
+    });
+    assertEq('smoke vpack --version', runText(join(smokeBin, 'vpack'), ['--version']), `vpack ${version}`);
+  } finally {
+    try {
+      server.kill('SIGTERM');
+    } catch {
+      // Server already exited.
+    }
+    sleepSync('0.2');
+  }
+}
+
+function main(): void {
+  const verifyDir = process.argv[2];
+  const version = process.argv[3];
+  if (!verifyDir || !version) {
+    throw new Error('usage: vjs eng/verify-release-latest.vts <verify-dir> <version>');
+  }
+  const dir = resolve(verifyDir);
+  assertEq('latest.txt', readFileSync(join(dir, 'latest.txt'), 'utf8'), `v${version}`);
+
+  runText('bash', [join(dir, 'install.sh'), '--self-test']);
+  const checked = runText('bash', [join(dir, 'install.sh'), '--check']);
+  const expectedLookup =
+    'Version lookup: https://github.com/neotales/vaelpack/releases/latest/download/latest.txt (offline; latest unresolved)';
+  if (!checked.includes(expectedLookup)) {
+    throw new Error(`install.sh --check missing latest lookup line:\n${checked}`);
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'verify-release-latest-'));
+  try {
+    const extractDir = join(root, 'extracted');
+    mkdirSync(extractDir, { recursive: true });
+    for (const name of ['vpack', 'vpack-notify']) {
+      const archive = join(dir, `${name}-${version}-linux-amd64-glibc.tar.gz`);
+      runText('tar', ['-xzf', archive, '-C', extractDir]);
+      assertEq(
+        `${name} --version`,
+        runText(join(extractDir, name), ['--version']),
+        `${name} ${version}`,
+      );
+      runText(join(extractDir, name), ['--help']);
+    }
+    loopbackLatestSmoke(dir, version, root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+try {
+  main();
+  console.log('verify-release-latest: ok');
+} catch (err) {
+  console.error(`verify-release-latest: FAILED: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+}

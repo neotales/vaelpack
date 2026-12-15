@@ -747,6 +747,8 @@ fn ps_execution(interpreter: &str) {
     ps_pinned_download_guards(root, interpreter);
     ps_github_latest_install(root, interpreter);
     ps_release_zip_install(root, interpreter);
+    #[cfg(any(unix, windows))]
+    ps_release_rejects_tar_listing_bomb(root, interpreter);
     ps_release_https_redirect(root, interpreter);
     #[cfg(target_os = "macos")]
     ps_macos_system_aliases(root, interpreter);
@@ -939,6 +941,61 @@ function Unused-HttpTransport",
     }
 }
 
+#[cfg(any(unix, windows))]
+fn ps_release_rejects_tar_listing_bomb(root: &Path, interpreter: &str) {
+    let release = fs::read_to_string(root.join(REMOTE_PS)).unwrap();
+    let mocked = release.replace(
+        "function Save-Https",
+        "function Save-Https([Uri]$Uri, [string]$Path, [long]$Limit) {\n    Assert-HttpsUri $Uri\n    [IO.File]::Copy([IO.Path]::Combine($env:TEST_RELEASE, $Uri.Segments[-1]), $Path)\n}\nfunction Unused-HttpTransport",
+    );
+    assert_ne!(mocked, release);
+    fs::write(root.join("release-listing-bomb.ps1"), &mocked).unwrap();
+    let assets = root.join("listing-bomb-assets");
+    fs::create_dir(&assets).unwrap();
+    let archive_name = "my-app-1.2.3-linux-amd64-glibc.tar.gz";
+    let archive = assets.join(archive_name);
+    // 25,000 short entries trip the entry-count cap first; 9,000 wide
+    // entries stay under it but exceed 4 MiB of listing text.
+    for (stem, count, repeat, message) in [
+        ("count", 25_000u32, 195usize, "Too many archive entries"),
+        (
+            "bytes",
+            9_000u32,
+            495usize,
+            "Archive listing exceeds size limit",
+        ),
+    ] {
+        write_tar_gz_named_entries(&archive, count, repeat);
+        let digest = vaelpack_checksum::hash("sha256", &archive).unwrap();
+        fs::write(
+            assets.join("SHA256SUMS.txt"),
+            format!("{digest}  {archive_name}\n"),
+        )
+        .unwrap();
+        let dest = root.join(format!("listing-bomb-{stem}-dest"));
+        expect_error(
+            &ps(root, interpreter, "release-listing-bomb.ps1")
+                .args([
+                    "-Os",
+                    "linux",
+                    "-Arch",
+                    "amd64",
+                    "-Libc",
+                    "glibc",
+                    "-Version",
+                    "1.2.3",
+                    "-InstallDir",
+                ])
+                .arg(&dest)
+                .env("TEST_RELEASE", &assets)
+                .output()
+                .unwrap(),
+            message,
+        );
+        assert!(!dest.exists());
+    }
+}
+
 fn ps_release_https_redirect(root: &Path, interpreter: &str) {
     let (plain_port, plain_count, plain_stop, plain_thread) = start_plain_listener();
     // Panics loudly (with server diagnostics) if the real TLS server
@@ -1061,15 +1118,15 @@ function Get-RealInstallItem",
 }
 
 #[cfg(any(unix, windows))]
-fn write_listing_bomb_tar_gz(path: &Path) {
+fn write_tar_gz_named_entries(path: &Path, count: u32, name_repeat: usize) {
     let file = fs::File::create(path).unwrap();
     let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(gzip);
-    for index in 0..25_000u32 {
+    for index in 0..count {
         let mut header = tar::Header::new_gnu();
         header.set_mode(0o644);
         header.set_size(0);
-        let name = format!("{index:05}{}", "a".repeat(195));
+        let name = format!("{index:05}{}", "a".repeat(name_repeat));
         builder.append_data(&mut header, name, &[][..]).unwrap();
     }
     let mut header = tar::Header::new_gnu();
@@ -1077,6 +1134,11 @@ fn write_listing_bomb_tar_gz(path: &Path) {
     header.set_size(u64::try_from(PAYLOAD.len()).unwrap());
     builder.append_data(&mut header, "my-app", PAYLOAD).unwrap();
     builder.into_inner().unwrap().finish().unwrap();
+}
+
+#[cfg(any(unix, windows))]
+fn write_listing_bomb_tar_gz(path: &Path) {
+    write_tar_gz_named_entries(path, 25_000, 195);
 }
 
 #[cfg(windows)]

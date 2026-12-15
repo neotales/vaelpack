@@ -16,6 +16,15 @@ Repo-local VaelJS (`vjs`) scripts enforced in CI.
   (valid workflows plus malicious/guarded/cache cases, using temporary
   fixture dirs cleaned up automatically). Run with
   `vjs eng/check-action-pins.test.vts`.
+- `verify-release-latest.vts` — verify a downloaded/staged release
+  directory for the `latest` pointer: `latest.txt` matches the version,
+  `install.sh --self-test`/`--check` pass, packaged `vpack` and
+  `vpack-notify` report the expected `--version`/`--help`, and an
+  unpinned install through a local loopback HTTPS
+  `/releases/latest/download/latest.txt` redirect (302 to the pinned
+  version path) installs a working binary. Temporary files and the
+  loopback server are cleaned up automatically. Run with
+  `vjs eng/verify-release-latest.vts <verify-dir> <version>`.
 
 ## Cross-platform SSH verification (mandatory)
 

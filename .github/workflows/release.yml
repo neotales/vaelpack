@@ -224,6 +224,10 @@ jobs:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.build.outputs.tag_oid }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vaelpack-${{ github.ref_name }}-linux-amd64
@@ -298,76 +302,35 @@ jobs:
           test "$(cat verify/latest.txt)" = "v${VER}"
           gh attestation verify "verify/latest.txt" --repo "$GH_REPO"
           jq -e '.bomFormat == "CycloneDX" and (.specVersion | length > 0) and (.serialNumber | startswith("urn:uuid:"))' "verify/vaelpack-${VER}.cdx.json" >/dev/null
-          bash verify/install.sh --self-test
-          bash verify/install.sh --check | grep -F 'Version lookup: https://github.com/neotales/vaelpack/releases/latest/download/latest.txt (offline; latest unresolved)'
-          SMOKE_TMP="$(mktemp -d)"
-          SMOKE_BIN="$SMOKE_TMP/bin"
-          SERVER_PID=""
-          cleanup_latest_smoke() {
-            if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
-            rm -rf "$SMOKE_TMP"
-          }
-          trap cleanup_latest_smoke EXIT
-          cat > "$SMOKE_TMP/server.py" <<'PY'
-          import ssl, sys
-          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-          from pathlib import Path
-          from urllib.parse import urlparse
-          verify_dir, cert, key, ready, ver = sys.argv[1:6]
-          class Handler(BaseHTTPRequestHandler):
-              def do_GET(self):
-                  path = urlparse(self.path).path
-                  if path.endswith("/releases/latest/download/latest.txt"):
-                      self.send_response(302)
-                      self.send_header("Location", f"/neotales/vaelpack/releases/download/v{ver}/latest.txt")
-                      self.send_header("Content-Length", "0")
-                      self.end_headers()
-                      return
-                  if path.startswith(f"/neotales/vaelpack/releases/download/v{ver}/"):
-                      file = Path(verify_dir) / Path(path).name
-                      if file.is_file():
-                          data = file.read_bytes()
-                          self.send_response(200)
-                          self.send_header("Content-Length", str(len(data)))
-                          self.end_headers()
-                          self.wfile.write(data)
-                          return
-                  self.send_response(404)
-                  self.send_header("Content-Length", "0")
-                  self.end_headers()
-              def log_message(self, format, *args):
-                  pass
-          server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-          ctx.load_cert_chain(cert, key)
-          server.socket = ctx.wrap_socket(server.socket, server_side=True)
-          Path(ready).write_text(str(server.server_address[1]))
-          server.serve_forever()
-          PY
-          openssl req -x509 -newkey rsa:2048 -keyout "$SMOKE_TMP/key.pem" -out "$SMOKE_TMP/cert.pem" -days 1 -nodes -subj "/CN=127.0.0.1" -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1
-          python3 "$SMOKE_TMP/server.py" "$PWD/verify" "$SMOKE_TMP/cert.pem" "$SMOKE_TMP/key.pem" "$SMOKE_TMP/port" "$VER" &
-          SERVER_PID=$!
-          for _ in {1..50}; do [ -s "$SMOKE_TMP/port" ] && break; sleep 0.1; done
-          PORT="$(cat "$SMOKE_TMP/port")"
-          mkdir -p "$SMOKE_TMP/shim" "$SMOKE_BIN"
-          REAL_CURL="$(command -v curl)"
-          cat > "$SMOKE_TMP/shim/curl" <<EOF
-          #!/usr/bin/env bash
-          exec "$REAL_CURL" --cacert "$SMOKE_TMP/cert.pem" "\$@"
-          EOF
-          chmod +x "$SMOKE_TMP/shim/curl"
-          PATH="$SMOKE_TMP/shim:$PATH" bash verify/install.sh --base-url "https://127.0.0.1:${PORT}/neotales/vaelpack/releases/download" --install-dir "$SMOKE_BIN"
-          test "$("$SMOKE_BIN/vpack" --version)" = "vpack ${VER}"
-          cleanup_latest_smoke
-          trap - EXIT
-          rm -rf /tmp/vpack-verify-smoke
-          mkdir -p /tmp/vpack-verify-smoke
-          tar -xzf "verify/vpack-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-verify-smoke
-          test "$(/tmp/vpack-verify-smoke/vpack --version)" = "vpack ${VER}"
-          /tmp/vpack-verify-smoke/vpack --help >/dev/null
-          tar -xzf "verify/vpack-notify-${VER}-linux-amd64-glibc.tar.gz" -C /tmp/vpack-verify-smoke
-          test "$(/tmp/vpack-verify-smoke/vpack-notify --version)" = "vpack-notify ${VER}"
-          /tmp/vpack-verify-smoke/vpack-notify --help >/dev/null
+      - name: Provision checksum-pinned vjs
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          mkdir -p "$BIN_DIR"
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          VJS_ARCHIVE_SHA256="1a6c0479d94d725e0ae0121340fef9ecd63004950396664b1073a41d149f8ca7"
+          VJS_BIN_SHA256="54dceb5c1c9cfe62bb8f64fd611f6efc37909f98a3b07ee36b870d2bee251bce"
+          if [ -f "$BIN_DIR/vjs" ] && echo "${VJS_BIN_SHA256}  ${BIN_DIR}/vjs" | sha256sum -c - >/dev/null 2>&1; then
+            echo "reusing checksum-verified $BIN_DIR/vjs"
+          else
+            curl -fsSL -o "$TMP_DIR/vjs.tar.gz" "https://github.com/neotales/vaeljs/releases/download/v0.0.0-alpha.18/vjs-v0.0.0-alpha.18-linux-amd64.tar.gz"
+            echo "${VJS_ARCHIVE_SHA256}  $TMP_DIR/vjs.tar.gz" | sha256sum -c -
+            tar -xzf "$TMP_DIR/vjs.tar.gz" -C "$TMP_DIR"
+            install -m 0755 "$TMP_DIR/vjs" "$BIN_DIR/vjs"
+            echo "${VJS_BIN_SHA256}  ${BIN_DIR}/vjs" | sha256sum -c -
+            chmod +x "$BIN_DIR/vjs"
+          fi
+          "$BIN_DIR/vjs" --version
+      - name: Verify latest release assets and loopback install smoke test
+        shell: bash
+        env:
+          VER: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          "$BIN_DIR/vjs" eng/verify-release-latest.vts verify "$VER"
       - name: Promote draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
